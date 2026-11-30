@@ -3,8 +3,10 @@
 # that holds `capacitor.config.json`, `ios/` and `native/` (this file's
 # folder). It copies the native Swift files into the app and adds them to its
 # target, points the storyboard at MainViewController (which registers the
-# plugins), lets the app reach providers over http, and adds VLC.
+# plugins), lets the app reach providers over http, keeps it landscape and
+# full screen, and adds VLC.
 require 'fileutils'
+require 'json'
 require 'xcodeproj'
 
 native = __dir__
@@ -37,13 +39,40 @@ plist = File.join(app_dir, 'Info.plist')
 buddy = lambda { |command| system('/usr/libexec/PlistBuddy', '-c', command, plist) }
 buddy.call('Delete :NSAppTransportSecurity')
 buddy.call('Add :NSAppTransportSecurity dict')
-buddy.call('Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true')
-buddy.call('Add :NSAppTransportSecurity:NSAllowsArbitraryLoadsInWebContent bool true')
-buddy.call('Add :NSAppTransportSecurity:NSAllowsArbitraryLoadsForMedia bool true')
+# This key ALONE lifts the https requirement everywhere (URLSession, web view,
+# media). iOS ignores it when any of the narrower keys is present as well
+# (InWebContent, ForMedia, LocalNetworking): with them, every http request of
+# URLSession failed with -1022 and no http-only provider could connect.
+buddy.call('Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true') or abort('Info.plist: NSAllowsArbitraryLoads')
 buddy.call('Set :CFBundleDisplayName Tamix IPTV') || buddy.call('Add :CFBundleDisplayName string Tamix IPTV')
 # Files the user downloads show in the Files app.
 buddy.call('Add :UIFileSharingEnabled bool true')
 buddy.call('Add :LSSupportsOpeningDocumentsInPlace bool true')
+
+# Always landscape and full screen, on iPhone and iPad.
+landscape = %w[UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight]
+%w[UISupportedInterfaceOrientations UISupportedInterfaceOrientations~ipad].each do |key|
+  buddy.call("Delete :#{key}")
+  buddy.call("Add :#{key} array") or abort("Info.plist: #{key}")
+  landscape.each_with_index { |value, index| buddy.call("Add :#{key}:#{index} string #{value}") or abort("Info.plist: #{key}") }
+end
+set_flag = lambda do |key|
+  buddy.call("Set :#{key} true") || buddy.call("Add :#{key} bool true") || abort("Info.plist: #{key}")
+end
+# iPad only honours the orientations of an app that opts out of multitasking.
+set_flag.call('UIRequiresFullScreen')
+set_flag.call('UIStatusBarHidden')
+set_flag.call('UIViewControllerBasedStatusBarAppearance')
+
+# The page draws edge to edge (viewport-fit=cover) and keeps its own safe
+# areas; a native inset on top of them would leave them twice. `cap sync`,
+# which runs after this script, copies the file into the app.
+config_path = File.join(root, 'capacitor.config.json')
+if File.exist?(config_path)
+  config = JSON.parse(File.read(config_path))
+  config['ios'] = (config['ios'] || {}).merge('contentInset' => 'never')
+  File.write(config_path, "#{JSON.pretty_generate(config)}\n")
+end
 
 podfile = File.join(root, 'ios/App/Podfile')
 pods = File.read(podfile)

@@ -1,78 +1,71 @@
 import AVFoundation
-import MobileVLCKit
 import UIKit
 
 /// Full-screen VLC player for Tamix on iPhone: plays what the iPhone's own
-/// player cannot (MPEG-TS live channels, MKV films), reports `started`,
-/// `time`, `ended`, `error` and `closed` to the web app like the Android
-/// player does, and closes with the ✕ (or by swiping down).
-final class TamixPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
+/// player cannot (MPEG-TS live channels, MKV films) and reports to the web app
+/// like Android's TamixPlayerActivity.
+///
+/// Live: reconnects by itself, swiping up or down changes channel and there is
+/// neither time bar nor pause. Films: a double tap jumps ten seconds, swiping
+/// down leaves. See TamixStream (opening and reconnecting), TamixVlcEngine (the
+/// only connection) and TamixPlayerGestures.
+final class TamixPlayerViewController: UIViewController {
     typealias Emit = (String, [String: Any]) -> Void
 
-    private let request: TamixPlayRequest
-    private let emit: Emit
-    private let player = VLCMediaPlayer()
-    private let videoView = UIView()
-    private let controls = UIView()
-    private let titleLabel = UILabel()
-    private let closeButton = UIButton(type: .system)
-    private let playButton = UIButton(type: .system)
-    private let slider = UISlider()
-    private let timeLabel = UILabel()
-    private let spinner = UIActivityIndicatorView(style: .large)
+    /// The web closes one channel and opens the next: the screen waits for it.
+    private static let handover: TimeInterval = 0.6
+    /// A zap the web never answers.
+    private static let zapAnswer: TimeInterval = 8
 
-    private var started = false
-    private var closed = false
-    private var seekedToStart = false
-    private var lastTimeEvent = Date.distantPast
-    private var playingSince: Date?
-    private var playedMs: Double = 0
-    private var hideTimer: Timer?
-    private var sliding = false
+    let screen = TamixPlayerScreen()
+    let stream = TamixStream()
+    private(set) lazy var zap = TamixZapController(overlay: screen.overlay)
+    private(set) lazy var trackOptions = TamixTrackOptions(stream: stream)
+    private(set) var request: TamixPlayRequest
+    private(set) var closed = false
+    var seeker = TamixSeekAccumulator()
+    var seekSettling: DispatchWorkItem?
 
-    // Live channels: how many times a VLC error is retried before giving up.
-    private static let maxLiveRetries = 2
-    private static let retryDelay: TimeInterval = 1.5
-    private var retryCount = 0
-    private var retryPending = false
-
-    // Last values painted on the controls, so a tick that changes nothing
-    // visible does no UI work.
-    private var lengthMs: Double = 0
-    private var shownSecond = -1
-    private var shownDuration: Double = 0
-
-    private var backgroundObserver: NSObjectProtocol?
+    private let emitRaw: Emit
+    private var zapSent = false
+    private var webStopped = false
+    private var handoverEnd: DispatchWorkItem?
+    private var zapTimeout: DispatchWorkItem?
+    private var ticker: Timer?
+    private var lifecycle: TamixPlayerLifecycle?
     private var dismissed = false
     private var dismissWaiters: [() -> Void] = []
 
     init(request: TamixPlayRequest, emit: @escaping Emit) {
         self.request = request
-        self.emit = emit
+        emitRaw = emit
         super.init(nibName: nil, bundle: nil)
     }
 
+    @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-
-    deinit { removeBackgroundObserver() }
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
-    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .allButUpsideDown }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
+    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
+
+    override func loadView() { view = screen }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .black
-        layout()
-        backgroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.pauseForBackground() }
-        start()
+        view.accessibilityViewIsModal = true
+        stream.host = self
+        zap.host = self
+        lifecycle = TamixPlayerLifecycle(self)
+        screen.adopt(TamixVlcEngine.shared.surface)
+        wireControls()
+        load(request)
     }
 
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        UIApplication.shared.isIdleTimerDisabled = true
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        trackOptions.applyPicture(screen: view.bounds.size)
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -80,77 +73,93 @@ final class TamixPlayerViewController: UIViewController, VLCMediaPlayerDelegate 
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
-    // MARK: - Playback
+    override func accessibilityPerformEscape() -> Bool {
+        close(reason: "user")
+        return true
+    }
 
-    private func makeMedia() -> VLCMedia {
-        let media = VLCMedia(url: request.url)
-        if let agent = request.userAgent, !agent.isEmpty {
-            media.addOption(":http-user-agent=\(agent)")
+    // MARK: - What the web asks
+
+    func load(_ next: TamixPlayRequest) {
+        cancelTimers()
+        dropSeek()
+        stream.release()
+        request = next
+        zapSent = false
+        webStopped = false
+        screen.setUp(live: next.isLive, title: next.title)
+        zap.setData(next.live, title: next.title)
+        lifecycle?.activateAudio()
+        stream.prepare(next, inFront: UIApplication.shared.applicationState != .background)
+        startTicker()
+        if next.isLive {
+            // Already on the way to another channel: this one never connects.
+            if zap.choosing {
+                screen.setBusy(true)
+                return
+            }
+            screen.showBanner(keep: false)
         }
-        if let referer = request.headers.first(where: { $0.key.lowercased() == "referer" })?.value {
-            media.addOption(":http-referrer=\(referer)")
-        }
-        // A steadier start on live channels, a quicker one on films.
-        media.addOption(":network-caching=\(request.isLive ? 2000 : 1200)")
-        media.addOption(":http-reconnect")
-        return media
+        stream.open()
     }
 
-    private func start() {
-        activateAudioSession()
-        player.delegate = self
-        player.drawable = videoView
-        player.media = makeMedia()
-        spinner.startAnimating()
-        player.play()
+    /// The web is done with that session: the connection goes now, the screen a
+    /// moment later unless the web opens the next channel meanwhile.
+    func stopSession(_ session: String?) {
+        if let asked = session, let mine = request.session, asked != mine { return }
+        guard !closed else { return }
+        webStopped = true
+        stopTicker()
+        stream.stop()
+        guard !zapSent else { return }
+        handoverEnd?.cancel()
+        handoverEnd = after(TamixPlayerViewController.handover) { $0.close(reason: "stopped") }
     }
 
-    /// Plays with the silent switch on and tells other apps' audio to step
-    /// aside. A failure here must never stop the video, so errors are ignored.
-    private func activateAudioSession() {
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.playback, mode: .moviePlayback)
-        } catch {}
-        do {
-            try session.setActive(true)
-        } catch {}
+    /// The web has nothing to open for that zap: no need to wait for it.
+    func zapRejected(_ session: String?) {
+        guard !closed, zapSent, let session = session, session == request.session else { return }
+        zapTimeout?.cancel()
+        zapUnanswered()
     }
 
-    private func deactivateAudioSession() {
-        do {
-            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        } catch {}
+    func updateLiveInfo(_ session: String?, now: TamixProgram?, next: TamixProgram?) {
+        guard !closed, let session = session, session == request.session else { return }
+        zap.setPrograms(now: now, next: next)
     }
 
+    /// Runs `block` once this player is off screen (right away if it already is).
+    func whenDismissed(_ block: @escaping () -> Void) {
+        if dismissed { block() } else { dismissWaiters.append(block) }
+    }
+
+    // MARK: - Leaving
+
+    /// The connection goes first; the web is back where it was before the
+    /// screen has finished fading.
     func close(reason: String) {
         guard !closed else { return }
         closed = true
-        hideTimer?.invalidate()
-        removeBackgroundObserver()
-        accumulatePlayed()
-        let position = Double(player.time.intValue)
-        refreshLength()
-        let duration = durationMs()
-        player.stop()
-        player.delegate = nil
-        deactivateAudioSession()
+        cancelTimers()
+        zap.cancel()
+        dropSeek()
+        lifecycle?.stop()
+        let position = stream.positionMs
+        let duration = stream.durationMs
+        let played = stream.playedMs
+        stream.release()
+        screen.tearDown()
         emit("closed", [
             "reason": reason,
-            "positionMs": max(0, position),
-            "durationMs": duration,
-            "playedMs": playedMs,
+            "positionMs": Double(position),
+            "durationMs": Double(duration),
+            "playedMs": played,
         ])
         if presentingViewController != nil {
             dismiss(animated: true) { self.finishDismiss() }
         } else {
             finishDismiss()
         }
-    }
-
-    /// Runs `block` once this player is off screen (right away if it already is).
-    func whenDismissed(_ block: @escaping () -> Void) {
-        if dismissed { block() } else { dismissWaiters.append(block) }
     }
 
     private func finishDismiss() {
@@ -160,285 +169,226 @@ final class TamixPlayerViewController: UIViewController, VLCMediaPlayerDelegate 
         waiters.forEach { $0() }
     }
 
-    private func removeBackgroundObserver() {
-        if let token = backgroundObserver {
-            NotificationCenter.default.removeObserver(token)
-            backgroundObserver = nil
-        }
-    }
-
-    /// Films pause when the app goes to the background; coming back does nothing
-    /// by itself. Live channels are left alone.
-    private func pauseForBackground() {
-        guard !closed, !request.isLive, player.isPlaying else { return }
-        player.pause()
-        updatePlayButton()
-    }
-
-    private func refreshLength() {
-        if request.isLive { return }
-        lengthMs = max(0, Double(player.media?.length.intValue ?? 0))
-    }
-
-    private func durationMs() -> Double {
-        if request.isLive { return -1 }
-        if lengthMs <= 0 { refreshLength() }
-        return lengthMs > 0 ? lengthMs : -1
-    }
-
-    private func accumulatePlayed() {
-        if let since = playingSince {
-            playedMs += Date().timeIntervalSince(since) * 1000
-            playingSince = nil
-        }
-    }
-
-    /// VLC may call its delegate off the main thread; everything that touches
-    /// UIKit or emits events to the web runs on the main thread.
-    private func onMain(_ work: @escaping () -> Void) {
-        if Thread.isMainThread {
-            work()
-        } else {
-            DispatchQueue.main.async { work() }
-        }
-    }
-
-    func mediaPlayerStateChanged(_ aNotification: Notification) {
-        // Read the state now: by the time a queued block runs it may have moved on.
-        let state = player.state
-        onMain { [weak self] in self?.handleState(state) }
-    }
-
-    func mediaPlayerTimeChanged(_ aNotification: Notification) {
-        let position = Double(player.time.intValue)
-        onMain { [weak self] in self?.handleTime(position) }
-    }
-
-    private func handleState(_ state: VLCMediaPlayerState) {
-        guard !closed else { return }
-        switch state {
-        case .playing:
-            // Playing again after a retry: the next error gets its full retries.
-            retryCount = 0
-            spinner.stopAnimating()
-            if playingSince == nil { playingSince = Date() }
-            if !started {
-                started = true
-                emit("started", [:])
-                if request.startMs > 0, !request.isLive, !seekedToStart {
-                    seekedToStart = true
-                    player.time = VLCTime(int: Int32(clamping: request.startMs))
-                }
-                scheduleHide()
-            }
-            updatePlayButton()
-        case .buffering, .opening:
-            if !started { spinner.startAnimating() }
-        case .paused:
-            accumulatePlayed()
-            updatePlayButton()
-        case .ended:
-            emit("ended", [:])
-            close(reason: "ended")
-        case .error:
-            handleError()
-        case .stopped:
-            // VLC stops at the end of some streams without `.ended`.
-            if started && !closed && !request.isLive {
-                emit("ended", [:])
-                close(reason: "ended")
-            }
-        default:
-            break
-        }
-    }
-
-    /// A live channel gets a couple of quiet retries before the error is real;
-    /// a film keeps the old behaviour (report and close at once).
-    private func handleError() {
-        if retryPending { return }
-        if request.isLive && retryCount < TamixPlayerViewController.maxLiveRetries {
-            retryCount += 1
-            retryPending = true
-            accumulatePlayed()
-            spinner.startAnimating()
-            DispatchQueue.main.asyncAfter(deadline: .now() + TamixPlayerViewController.retryDelay) { [weak self] in
-                guard let self = self else { return }
-                self.retryPending = false
-                guard !self.closed else { return }
-                self.player.stop()
-                self.player.media = self.makeMedia()
-                self.player.play()
-            }
-            return
-        }
-        emit("error", ["kind": "unknown", "code": "VLC_ERROR"])
+    private func fail(_ failure: TamixStreamFailure, code: String, httpStatus: Int) {
+        var data: [String: Any] = ["kind": failure.kind, "code": code]
+        if httpStatus > 0 { data["httpStatus"] = httpStatus }
+        emit("error", data)
         close(reason: "error")
     }
 
-    private func handleTime(_ position: Double) {
+    /// Every event says whose it is: a late one must not reach the next channel.
+    private func emit(_ event: String, _ data: [String: Any]) {
+        var payload = data
+        if let session = request.session { payload["sessionId"] = session }
+        emitRaw(event, payload)
+    }
+
+    // MARK: - Timers
+
+    private func after(
+        _ seconds: TimeInterval, _ action: @escaping (TamixPlayerViewController) -> Void
+    ) -> DispatchWorkItem {
+        let work = DispatchWorkItem { [weak self] in
+            if let self = self { action(self) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+        return work
+    }
+
+    private func cancelTimers() {
+        handoverEnd?.cancel()
+        zapTimeout?.cancel()
+        stopTicker()
+    }
+
+    private func dropSeek() {
+        seekSettling?.cancel()
+        _ = seeker.commit()
+    }
+
+    func startTicker() {
+        stopTicker()
         guard !closed else { return }
-        let now = Date()
-        let emitDue = now.timeIntervalSince(lastTimeEvent) >= 1
-        if emitDue { refreshLength() }
-        let duration = durationMs()
-        if duration > 0 {
-            // Repaint only when the shown second (or the length) changed.
-            let second = Int(position / 1000)
-            if second != shownSecond || duration != shownDuration {
-                shownSecond = second
-                shownDuration = duration
-                if !sliding {
-                    slider.value = Float(position / duration)
-                }
-                timeLabel.text = "\(format(position)) / \(format(duration))"
-            }
-        } else if shownDuration != -1 {
-            shownDuration = -1
-            shownSecond = -1
-            timeLabel.text = "EN DIRECTO"
-        }
-        if emitDue {
-            lastTimeEvent = now
-            emit("time", [
-                "positionMs": position,
-                "durationMs": duration,
-                "playing": player.isPlaying,
-            ])
-        }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(timer, forMode: .common)
+        ticker = timer
     }
 
-    // MARK: - Controls
+    func stopTicker() {
+        ticker?.invalidate()
+        ticker = nil
+    }
 
-    private func layout() {
-        videoView.backgroundColor = .black
-        videoView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(videoView)
-
-        controls.translatesAutoresizingMaskIntoConstraints = false
-        controls.backgroundColor = UIColor.black.withAlphaComponent(0.35)
-        view.addSubview(controls)
-
-        titleLabel.text = request.title
-        titleLabel.textColor = .white
-        titleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        closeButton.setImage(UIImage(systemName: "xmark"), for: .normal)
-        closeButton.tintColor = .white
-        closeButton.accessibilityLabel = "Cerrar"
-        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
-
-        playButton.tintColor = .white
-        playButton.addTarget(self, action: #selector(playTapped), for: .touchUpInside)
-        playButton.translatesAutoresizingMaskIntoConstraints = false
-        playButton.setPreferredSymbolConfiguration(
-            UIImage.SymbolConfiguration(pointSize: 44, weight: .regular), forImageIn: .normal
-        )
-        updatePlayButton()
-
-        slider.minimumTrackTintColor = UIColor(red: 0.9, green: 0.04, blue: 0.08, alpha: 1)
-        slider.isHidden = request.isLive
-        slider.addTarget(self, action: #selector(sliderBegan), for: .touchDown)
-        slider.addTarget(self, action: #selector(sliderEnded), for: [.touchUpInside, .touchUpOutside, .touchCancel])
-        slider.translatesAutoresizingMaskIntoConstraints = false
-
-        timeLabel.textColor = .white
-        timeLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
-        timeLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        spinner.color = .white
-        spinner.hidesWhenStopped = true
-        spinner.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(spinner)
-
-        [titleLabel, closeButton, playButton, slider, timeLabel].forEach(controls.addSubview)
-
-        let guide = view.safeAreaLayoutGuide
-        NSLayoutConstraint.activate([
-            videoView.topAnchor.constraint(equalTo: view.topAnchor),
-            videoView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            videoView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            videoView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-
-            controls.topAnchor.constraint(equalTo: view.topAnchor),
-            controls.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            controls.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            controls.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-
-            closeButton.topAnchor.constraint(equalTo: guide.topAnchor, constant: 12),
-            closeButton.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 16),
-            closeButton.widthAnchor.constraint(equalToConstant: 44),
-            closeButton.heightAnchor.constraint(equalToConstant: 44),
-
-            titleLabel.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
-            titleLabel.leadingAnchor.constraint(equalTo: closeButton.trailingAnchor, constant: 8),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: guide.trailingAnchor, constant: -16),
-
-            playButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            playButton.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-
-            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-
-            timeLabel.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -12),
-            timeLabel.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -16),
-
-            slider.centerYAnchor.constraint(equalTo: timeLabel.centerYAnchor),
-            slider.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 16),
-            slider.trailingAnchor.constraint(equalTo: timeLabel.leadingAnchor, constant: -12),
+    private func tick() {
+        let playing = stream.tick()
+        guard !closed else { return }
+        // VLC turns this off in every stop, also while it reconnects.
+        UIApplication.shared.isIdleTimerDisabled = !stream.paused && !screen.message.showingFailure
+        if !request.isLive, !seeker.pending, !screen.film.slider.isTracking {
+            screen.film.setTime(positionMs: stream.positionMs, durationMs: stream.durationMs)
+        }
+        emit("time", [
+            "positionMs": Double(stream.positionMs),
+            "durationMs": Double(stream.durationMs),
+            "playing": playing,
         ])
-
-        view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(toggleControls)))
-        let swipe = UISwipeGestureRecognizer(target: self, action: #selector(closeTapped))
-        swipe.direction = .down
-        view.addGestureRecognizer(swipe)
     }
 
-    private func updatePlayButton() {
-        let name = player.isPlaying ? "pause.fill" : "play.fill"
-        playButton.setImage(UIImage(systemName: name), for: .normal)
+    // MARK: - Asked by the viewer
+
+    func retryNow() {
+        screen.message.clear()
+        screen.hideControls()
+        if webStopped {
+            // The web let it go (another page, the parental lock).
+            close(reason: "stopped")
+            return
+        }
+        // First: a dropped choice must not open it a second time.
+        stream.retryNow()
+        zap.cancel()
     }
 
-    private func scheduleHide() {
-        hideTimer?.invalidate()
-        hideTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
-            UIView.animate(withDuration: 0.25) { self?.controls.alpha = 0 }
+    func step(_ delta: Int) {
+        guard request.isLive else { return }
+        screen.options.close()
+        zap.step(delta)
+    }
+
+    func openOptions() {
+        guard stream.opened, !screen.message.showingFailure, !zapSent else { return }
+        screen.hideControls()
+        refreshOptions()
+    }
+
+    private func refreshOptions() {
+        screen.options.show(trackOptions.sections(live: request.isLive, screen: view.bounds.size) { [weak self] in
+            self?.refreshOptions()
+        })
+    }
+
+    // MARK: - Background and other apps' sound
+
+    func toBack() {
+        stopTicker()
+        screen.hideControls()
+        // First: whatever the dropped choice opens must wait for toFront.
+        stream.toBack()
+        zap.cancel()
+    }
+
+    func toFront() {
+        guard !closed else { return }
+        lifecycle?.activateAudio()
+        if !webStopped { startTicker() }
+        stream.toFront(mayOpen: !screen.message.showingFailure && !zapSent && !webStopped)
+    }
+
+    /// Another app took the sound, or the headphones came off.
+    func soundLost() {
+        guard !closed else { return }
+        if request.isLive {
+            guard stream.active, !zapSent else { return }
+            stream.stop()
+            screen.showFailure(TamixPlayerText.livePaused)
+        } else {
+            stream.pause()
         }
     }
 
-    @objc private func toggleControls() {
-        let show = controls.alpha < 0.5
-        UIView.animate(withDuration: 0.2) { self.controls.alpha = show ? 1 : 0 }
-        if show { scheduleHide() }
-    }
-
-    @objc private func closeTapped() { close(reason: "user") }
-
-    @objc private func playTapped() {
-        if player.isPlaying { player.pause() } else { player.play() }
-        updatePlayButton()
-        scheduleHide()
-    }
-
-    @objc private func sliderBegan() {
-        sliding = true
-        hideTimer?.invalidate()
-    }
-
-    @objc private func sliderEnded() {
-        sliding = false
-        let duration = durationMs()
-        if duration > 0 {
-            player.time = VLCTime(int: Int32(clamping: Int64(Double(slider.value) * duration)))
+    private func zapUnanswered() {
+        zapSent = false
+        if webStopped {
+            close(reason: "stopped")
+            return
         }
-        scheduleHide()
+        zap.revert()
+        stream.retryNow()
+        screen.message.showBrief(TamixPlayerText.zapFailed)
+    }
+}
+
+// MARK: - TamixStreamHost
+
+extension TamixPlayerViewController: TamixStreamHost {
+    func streamPlaying(first: Bool) {
+        screen.setBusy(false)
+        if first {
+            // What is on screen is not a failure any more.
+            screen.message.clear()
+            emit("started", [:])
+        } else if !seeker.pending && !screen.film.slider.isTracking {
+            screen.message.clearWorking()
+        }
+        screen.film.setPaused(false)
     }
 
-    private func format(_ ms: Double) -> String {
-        let total = Int(ms / 1000)
-        let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60)
-        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+    func streamWaiting() {
+        screen.setBusy(true)
+        screen.film.setPaused(false)
+    }
+
+    func streamPaused() {
+        screen.setBusy(false)
+        screen.film.setPaused(true)
+        screen.showControls(canZap: false, stay: true)
+    }
+
+    func streamEnded() {
+        emit("ended", [:])
+        close(reason: "ended")
+    }
+
+    func streamReconnecting(_ attempt: Int, of attempts: Int) {
+        screen.setBusy(false)
+        screen.message.showWorking(TamixPlayerText.reconnecting(attempt, attempts))
+    }
+
+    func streamGaveUp(_ failure: TamixStreamFailure, code: String, httpStatus: Int) {
+        guard !zapSent, !closed else { return }
+        guard request.isLive, failure != .unknown else {
+            // The web still has other engines and sources for this.
+            fail(failure, code: code, httpStatus: httpStatus)
+            return
+        }
+        screen.showFailure(TamixPlayerText.reason(failure, httpStatus: httpStatus))
+        guard failure == .channel || failure == .network || failure == .server else { return }
+        var data: [String: Any] = ["kind": failure == .channel ? "channel" : "network"]
+        if httpStatus > 0 { data["httpStatus"] = httpStatus }
+        emit("unavailable", data)
+    }
+}
+
+// MARK: - TamixZapHost
+
+extension TamixPlayerViewController: TamixZapHost {
+    func zapChosen(_ index: Int, channel: TamixChannel?) {
+        guard !closed else { return }
+        if zap.isPlaying(index) && !zapSent {
+            if screen.message.showingFailure || !stream.opened { retryNow() }
+            return
+        }
+        // One connection: this channel closes before the next one is asked for.
+        stream.stop()
+        screen.message.clear()
+        screen.setBusy(true)
+        zapSent = true
+        var data: [String: Any] = ["number": index + 1]
+        if let id = channel?.id { data["id"] = id }
+        emit("zap", data)
+        handoverEnd?.cancel()
+        zapTimeout?.cancel()
+        zapTimeout = after(TamixPlayerViewController.zapAnswer) { $0.zapUnanswered() }
+    }
+
+    /// The channel of a skipped load was never opened: now it is the one.
+    func zapDropped() {
+        guard !closed, !zapSent, !webStopped, stream.isLoaded, !stream.active,
+              !screen.message.showingFailure else { return }
+        stream.open()
+    }
+
+    func zapShowBanner(keep: Bool) {
+        screen.showBanner(keep: keep)
     }
 }
