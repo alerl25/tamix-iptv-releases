@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 protocol TamixStreamHost: AnyObject {
     /// Picture on screen. `first`: for the first time in this session.
@@ -9,6 +10,8 @@ protocol TamixStreamHost: AnyObject {
     /// A film finished. Live channels never do.
     func streamEnded()
     func streamReconnecting(_ attempt: Int, of attempts: Int)
+    /// The live signal just failed; the web may have another one.
+    func streamSignalFailed(_ failure: TamixStreamFailure, httpStatus: Int)
     /// Nothing left to try.
     func streamGaveUp(_ failure: TamixStreamFailure, code: String, httpStatus: Int)
 }
@@ -18,7 +21,12 @@ protocol TamixStreamHost: AnyObject {
 final class TamixStream: TamixVlcEngineOwner {
     private static let stablePlayback: TimeInterval = 10
     // Time without the picture moving that counts as a dropped connection.
+    // With other signals to try, a live one is given up on sooner.
+    private static let quickStall: TimeInterval = 10
     private static let liveStall: TimeInterval = 20
+    private static let offlineRetry: TimeInterval = 3
+    // A reported signal stays closed this long waiting for the web.
+    private static let signalHold: TimeInterval = 15
     private static let filmStall: TimeInterval = 40
     // VLC reports the time a few times per second while the picture moves.
     private static let moving: TimeInterval = 2
@@ -36,6 +44,11 @@ final class TamixStream: TamixVlcEngineOwner {
     private var suspended = false
     private(set) var paused = false
     private var everPlayed = false
+    private var failureReported = false
+    /// Closed after the report: the account's connection is the web's to use.
+    private var held = false
+    private let network = NWPathMonitor()
+    private var online = true
     private var showing = false
     private var lastTime: Int64 = -1
     private var lastProgress: TimeInterval = 0
@@ -51,6 +64,16 @@ final class TamixStream: TamixVlcEngineOwner {
 
     private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var live: Bool { request?.isLive ?? true }
+    private var quick: Bool { (request?.failover ?? false) && policy.attempts == 0 }
+
+    init() {
+        network.pathUpdateHandler = { [weak self] path in
+            DispatchQueue.main.async { self?.online = path.status == .satisfied }
+        }
+        network.start(queue: DispatchQueue(label: "tamix.stream.network"))
+    }
+
+    deinit { network.cancel() }
 
     var isLoaded: Bool { request != nil }
     /// False until open(): a channel skipped in a burst never connects.
@@ -71,6 +94,7 @@ final class TamixStream: TamixVlcEngineOwner {
         suspended = false
         paused = false
         everPlayed = false
+        failureReported = false
         chosenAudio = nil
         chosenSubtitle = nil
         playedSeconds = 0
@@ -201,7 +225,8 @@ final class TamixStream: TamixVlcEngineOwner {
         lastTick = now
         if engine.owner === self, engine.isOpen {
             if !live { knownDurationMs = max(knownDurationMs, engine.lengthMs) }
-            let limit = live ? TamixStream.liveStall : TamixStream.filmStall
+            let liveLimit = quick ? TamixStream.quickStall : TamixStream.liveStall
+            let limit = live ? liveLimit : TamixStream.filmStall
             if !paused, now - lastProgress > limit {
                 recover(.network, code: "STREAM_TIMEOUT", httpStatus: 0)
             } else if showing, !paused, !playing {
@@ -257,6 +282,22 @@ final class TamixStream: TamixVlcEngineOwner {
     /// Waits and tries again, or tells the host there is no point.
     private func recover(_ failure: TamixStreamFailure, code: String, httpStatus: Int) {
         stop()
+        if live && !online {
+            // Without a connection nothing is the signal's fault, and no attempt is spent.
+            host?.streamWaiting()
+            schedule(after: TamixStream.offlineRetry)
+            return
+        }
+        if live, request?.failover == true, !failureReported, failure.signalMayBeDown {
+            failureReported = true
+            // Nothing reconnects here until the web takes over, says it has no
+            // other signal (carryOn) or never answers.
+            held = true
+            host?.streamWaiting()
+            schedule(after: TamixStream.signalHold)
+            host?.streamSignalFailed(failure, httpStatus: httpStatus)
+            return
+        }
         guard let delay = policy.nextDelay(failure, live: live) else {
             host?.streamGaveUp(failure, code: code, httpStatus: httpStatus)
             return
@@ -265,14 +306,27 @@ final class TamixStream: TamixVlcEngineOwner {
         if policy.attempts > 1 {
             host?.streamReconnecting(policy.attempts, of: policy.maxAttempts(failure, live: live))
         }
+        schedule(after: delay)
+    }
+
+    private func schedule(after delay: TimeInterval) {
         let work = DispatchWorkItem { [weak self] in self?.open() }
         retry = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    /// The web has no other signal for the one reported: back to reconnecting
+    /// it. False when it was not being held.
+    func carryOn() -> Bool {
+        guard held else { return false }
+        self.open()
+        return true
+    }
+
     private func cancelRetry() {
         retry?.cancel()
         retry = nil
+        held = false
     }
 
     private func resetProgress() {

@@ -13,6 +13,8 @@ struct TamixPlayRequest {
     let session: String?
     /// The session whose zap this answers.
     let replaces: String?
+    /// The web has other signals of this channel.
+    let failover: Bool
     var live: TamixLiveData
 
     /// Nil when there is no address to play.
@@ -31,6 +33,7 @@ struct TamixPlayRequest {
         isLive = liveStream
         session = call.getString("sessionId")
         replaces = call.getString("replaces")
+        failover = liveStream && (call.getBool("failover") ?? false)
         if liveStream {
             live = TamixLiveData(
                 channels: TamixChannelWindow(call.getObject("channels")),

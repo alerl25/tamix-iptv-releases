@@ -13,6 +13,7 @@ enum TamixPlayerText {
     static let livePaused = pick("El directo está parado.", "Live playback is stopped.")
     static let channelPrevious = pick("Canal anterior", "Previous channel")
     static let channelNext = pick("Canal siguiente", "Next channel")
+    static let switching = pick("Cambiando a otra señal…", "Switching to another signal…")
     static let zapFailed = pick("No se ha podido cambiar de canal", "The channel could not be changed")
     static let options = pick("Audio, subtítulos e imagen", "Audio, subtitles and picture")
     static let audio = pick("Audio", "Audio")

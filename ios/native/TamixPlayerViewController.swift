@@ -16,6 +16,8 @@ final class TamixPlayerViewController: UIViewController {
     private static let handover: TimeInterval = 0.6
     /// A zap the web never answers.
     private static let zapAnswer: TimeInterval = 8
+    /// After a failure the web may be opening another signal.
+    private static let sourceHandover: TimeInterval = 3
 
     let screen = TamixPlayerScreen()
     let stream = TamixStream()
@@ -28,6 +30,8 @@ final class TamixPlayerViewController: UIViewController {
 
     private let emitRaw: Emit
     private var zapSent = false
+    /// The web was told this signal failed: its next play may replace it.
+    private var signalFailed = false
     private var webStopped = false
     private var handoverEnd: DispatchWorkItem?
     private var zapTimeout: DispatchWorkItem?
@@ -87,6 +91,8 @@ final class TamixPlayerViewController: UIViewController {
         request = next
         zapSent = false
         webStopped = false
+        let switching = signalFailed
+        signalFailed = false
         screen.setUp(live: next.isLive, title: next.title)
         zap.setData(next.live, title: next.title)
         lifecycle?.activateAudio()
@@ -101,6 +107,9 @@ final class TamixPlayerViewController: UIViewController {
             screen.showBanner(keep: false)
         }
         stream.open()
+        if switching && next.isLive {
+            screen.message.showBrief(TamixPlayerText.switching)
+        }
     }
 
     /// The web is done with that session: the connection goes now, the screen a
@@ -113,12 +122,20 @@ final class TamixPlayerViewController: UIViewController {
         stream.stop()
         guard !zapSent else { return }
         handoverEnd?.cancel()
-        handoverEnd = after(TamixPlayerViewController.handover) { $0.close(reason: "stopped") }
+        let wait = signalFailed || screen.message.showingFailure
+            ? TamixPlayerViewController.sourceHandover
+            : TamixPlayerViewController.handover
+        handoverEnd = after(wait) { $0.close(reason: "stopped") }
     }
 
-    /// The web has nothing to open for that zap: no need to wait for it.
+    /// The web has nothing to open for that zap, or no other signal for the one
+    /// reported: no need to wait for it.
     func zapRejected(_ session: String?) {
-        guard !closed, zapSent, let session = session, session == request.session else { return }
+        guard !closed, let session = session, session == request.session else { return }
+        if !zapSent {
+            if stream.carryOn() { signalFailed = false }
+            return
+        }
         zapTimeout?.cancel()
         zapUnanswered()
     }
@@ -352,7 +369,18 @@ extension TamixPlayerViewController: TamixStreamHost {
             return
         }
         screen.showFailure(TamixPlayerText.reason(failure, httpStatus: httpStatus))
-        guard failure == .channel || failure == .network || failure == .server else { return }
+        // After every wait, a refused account too: another list may play it.
+        reportUnavailable(failure, httpStatus: httpStatus)
+    }
+
+    func streamSignalFailed(_ failure: TamixStreamFailure, httpStatus: Int) {
+        guard !zapSent, !closed else { return }
+        // The stream is held closed until the web answers (TamixStream).
+        reportUnavailable(failure, httpStatus: httpStatus)
+    }
+
+    private func reportUnavailable(_ failure: TamixStreamFailure, httpStatus: Int) {
+        signalFailed = true
         var data: [String: Any] = ["kind": failure == .channel ? "channel" : "network"]
         if httpStatus > 0 { data["httpStatus"] = httpStatus }
         emit("unavailable", data)
@@ -370,6 +398,7 @@ extension TamixPlayerViewController: TamixZapHost {
         }
         // One connection: this channel closes before the next one is asked for.
         stream.stop()
+        signalFailed = false
         screen.message.clear()
         screen.setBusy(true)
         zapSent = true

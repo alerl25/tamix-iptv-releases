@@ -4,7 +4,7 @@
 # folder). It copies the native Swift files into the app and adds them to its
 # target, points the storyboard at MainViewController (which registers the
 # plugins), lets the app reach providers over http, keeps it landscape and
-# full screen, and adds VLC.
+# full screen, puts Tamix's icon and adds VLC.
 require 'fileutils'
 require 'json'
 require 'xcodeproj'
@@ -73,6 +73,23 @@ if File.exist?(config_path)
   config['ios'] = (config['ios'] || {}).merge('contentInset' => 'never')
   File.write(config_path, "#{JSON.pretty_generate(config)}\n")
 end
+
+# The app icon: Tamix's, not the Capacitor logo the template ships with
+# (Alejandro, 27-nov-2026: «no tiene icono»). One 1024 px opaque PNG; Xcode
+# makes every size from it.
+icon_set = File.join(app_dir, 'Assets.xcassets/AppIcon.appiconset')
+abort('No AppIcon.appiconset') unless Dir.exist?(icon_set)
+Dir[File.join(icon_set, '*.png')].each { |old| File.delete(old) }
+FileUtils.cp(File.join(native, 'AppIcon-1024.png'), File.join(icon_set, 'AppIcon-1024.png'))
+File.write(File.join(icon_set, 'Contents.json'), <<~JSON)
+  {
+    "images" : [
+      { "filename" : "AppIcon-1024.png", "idiom" : "universal", "platform" : "ios", "size" : "1024x1024" }
+    ],
+    "info" : { "author" : "xcode", "version" : 1 }
+  }
+JSON
+puts 'app icon: Tamix'
 
 podfile = File.join(root, 'ios/App/Podfile')
 pods = File.read(podfile)

@@ -9,8 +9,9 @@ The iPhone app is the same web app as Android, inside a Capacitor shell, with on
 - `TamixDevicePlugin.swift`: `TamixDevice.info()` → `{ tv: false }`.
 - `TamixNetPlugin.swift`: plain GETs for the web app, handed over as a file, with the exact URLSession error number (`native-http.ts`).
 - `TamixKeyboard.swift`: the web view shrinks to the part above the keyboard, without its accessory bar (`native-keyboard.ts`).
-- `MainViewController.swift`: registers the plugins (the storyboard points here).
-- `prepare.rb`: turns the project `npx cap add ios` generates into Tamix's (files in the target, storyboard, http allowed, landscape and full screen, `contentInset: never`, `pod 'MobileVLCKit'`).
+- `MainViewController.swift`: registers the plugins (the storyboard points here) and sends a swipe from the left edge to the web app's layered Back (`tamix-swipe-back`).
+- `prepare.rb`: turns the project `npx cap add ios` generates into Tamix's (files in the target, storyboard, http allowed, landscape and full screen, Tamix's icon from `AppIcon-1024.png`, `contentInset: never`, `pod 'MobileVLCKit'`).
+- `AppIcon-1024.png`: the app icon, a copy of `apps/web/src/assets/icons/icon-1024.png` (opaque, as Apple requires).
 
 ## Build (free, no Mac)
 

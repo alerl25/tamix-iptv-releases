@@ -28,6 +28,10 @@ enum TamixStreamFailure {
         }
     }
 
+    /// Another signal of the channel is worth trying at once. A refused or busy
+    /// account is often the previous connection still counted: those wait.
+    var signalMayBeDown: Bool { self == .network || self == .server || self == .channel }
+
     /// The kind the web understands (`NativePlayerErrorKind`).
     var kind: String { self == .unknown ? "unknown" : "network" }
 }
