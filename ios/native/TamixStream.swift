@@ -20,10 +20,9 @@ protocol TamixStreamHost: AnyObject {
 /// where a film was and closes the connection whenever nobody needs it.
 final class TamixStream: TamixVlcEngineOwner {
     private static let stablePlayback: TimeInterval = 10
-    // Time without the picture moving that counts as a dropped connection.
-    // With other signals to try, a live one is given up on sooner.
-    private static let quickStall: TimeInterval = 10
-    private static let liveStall: TimeInterval = 20
+    // Time without the picture moving that counts as a dropped connection:
+    // a live one has its limits in TamixSignalClock (shorter with other
+    // signals to try).
     private static let offlineRetry: TimeInterval = 3
     // A reported signal stays closed this long waiting for the web.
     private static let signalHold: TimeInterval = 15
@@ -38,6 +37,9 @@ final class TamixStream: TamixVlcEngineOwner {
     private let engine = TamixVlcEngine.shared
     private var request: TamixPlayRequest?
     private var policy = TamixReconnectPolicy()
+    private var clock = TamixSignalClock()
+    /// Outlives each signal: counts the quick switches of the whole viewing.
+    private var flap = TamixSignalFlap()
     private var retry: DispatchWorkItem?
     private var inFront = true
     /// Closed because nobody watches; opens again on the way back.
@@ -64,7 +66,6 @@ final class TamixStream: TamixVlcEngineOwner {
 
     private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var live: Bool { request?.isLive ?? true }
-    private var quick: Bool { (request?.failover ?? false) && policy.attempts == 0 }
 
     init() {
         network.pathUpdateHandler = { [weak self] path in
@@ -225,9 +226,13 @@ final class TamixStream: TamixVlcEngineOwner {
         lastTick = now
         if engine.owner === self, engine.isOpen {
             if !live { knownDurationMs = max(knownDurationMs, engine.lengthMs) }
-            let liveLimit = quick ? TamixStream.quickStall : TamixStream.liveStall
+            let liveLimit = clock.limit(
+                failover: request?.failover ?? false,
+                attempts: policy.attempts,
+                flapAllows: flap.allows(now))
             let limit = live ? liveLimit : TamixStream.filmStall
             if !paused, now - lastProgress > limit {
+                if live, TamixSignalClock.isQuick(limit) { flap.record(now) }
                 recover(.network, code: "STREAM_TIMEOUT", httpStatus: 0)
             } else if showing, !paused, !playing {
                 host?.streamWaiting()
@@ -243,6 +248,7 @@ final class TamixStream: TamixVlcEngineOwner {
         lastTime = ms
         guard moved, !paused else { return }
         lastProgress = uptime
+        clock.moved()
         if live || ms > 0 { positionMs = ms }
         if !showing {
             showing = true
@@ -331,6 +337,7 @@ final class TamixStream: TamixVlcEngineOwner {
 
     private func resetProgress() {
         showing = false
+        clock.reset()
         lastTime = -1
         lastProgress = uptime
         playingSince = 0
