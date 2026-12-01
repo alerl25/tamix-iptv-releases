@@ -6,6 +6,7 @@ The iPhone app is the same web app as Android, inside a Capacitor shell, with on
 - `TamixVlcEngine.swift`: the app's only VLC player. Reusing it is what closes one connection before opening the next; never create a second one.
 - `TamixStream.swift` + `TamixPlaybackRules.swift`: opening, reconnecting and why a stream stopped. `TamixZapController.swift`: channel changes, answered by the web.
 - `TamixPlayerScreen.swift`, `TamixLiveOverlay.swift`, `TamixPlayerUi.swift`, `TamixTrackOptions.swift`, `TamixPlayerGestures.swift`, `TamixPlayerText.swift`: views, gestures and texts (Spanish and English).
+- `TamixPictureRule.swift`: which «Imagen» mode a stream gets (Foundation only; Android's `TamixPictureRule.java` line for line, tested there).
 - `TamixDevicePlugin.swift`: `TamixDevice.info()` → `{ tv: false }`.
 - `TamixNetPlugin.swift`: plain GETs for the web app, handed over as a file, with the exact URLSession error number (`native-http.ts`).
 - `TamixKeyboard.swift`: the web view shrinks to the part above the keyboard, without its accessory bar (`native-keyboard.ts`).

@@ -151,6 +151,51 @@ final class TamixMessageView: UIView {
     }
 }
 
+/// A brief word at the top of the picture that goes by itself, like the
+/// feedback of Android's phone controls. Never takes a touch, and never
+/// touches the message (whose failure means «tap to retry»).
+final class TamixFeedbackView: UIView {
+    private static let visible: TimeInterval = 0.7
+
+    private let text = TamixUi.label(18, .medium)
+    private var hiding: DispatchWorkItem?
+
+    init() {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        isUserInteractionEnabled = false
+        backgroundColor = TamixUi.panel
+        layer.cornerRadius = 12
+        isHidden = true
+        addSubview(text)
+        NSLayoutConstraint.activate([
+            text.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            text.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+            text.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            text.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func show(_ words: String) {
+        text.text = words
+        isHidden = false
+        UIAccessibility.post(notification: .announcement, argument: words)
+        hiding?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.hide() }
+        hiding = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + TamixFeedbackView.visible, execute: work)
+    }
+
+    func hide() {
+        hiding?.cancel()
+        hiding = nil
+        isHidden = true
+    }
+}
+
 /// Audio, subtitles and picture on the right side, over the picture.
 final class TamixOptionsPanel: UIView {
     struct Option {

@@ -3,18 +3,72 @@ import UIKit
 /// Builds the rows of the options panel from what the stream really has.
 final class TamixTrackOptions {
     private static let speeds: [Float] = [0.75, 1, 1.25, 1.5, 2]
+    /// Same words as Android's SharedPreferences: fit, zoom or fill.
+    private static let pictureKey = "tamix.player.picture"
 
     private let engine = TamixVlcEngine.shared
     private let stream: TamixStream
-    /// Kept from one channel to the next.
+    /// On screen now: the viewer's remembered choice, or what TamixPictureRule
+    /// decides for each stream from the shape of its video.
     private(set) var picture = TamixPicture.fit
+    /// The engine's stream on which the viewer chose: nothing automatic on it.
+    private var chosenOnStream = -1
+    private var screen = CGSize.zero
+    private var appliedPicture: TamixPicture?
+    private var appliedScreen = CGSize.zero
 
     init(stream: TamixStream) {
         self.stream = stream
+        engine.onVideoRatio = { [weak self] _ in
+            // A new stream: VLC gets the setting again even if it is the same.
+            self?.appliedPicture = nil
+            self?.decide()
+        }
     }
 
-    /// After a rotation or a new stream: the shapes depend on the screen.
-    func applyPicture(screen: CGSize) {
+    var filled: Bool { picture != .fit }
+
+    /// After a layout or a rotation: the shapes depend on the screen. Decides
+    /// again only when the screen's size changes.
+    func applyPicture(screen size: CGSize) {
+        guard size != screen else {
+            apply()
+            return
+        }
+        screen = size
+        decide()
+    }
+
+    /// The viewer's choice (options, button or pinch): shown and remembered.
+    func choose(_ mode: TamixPicture, screen size: CGSize) {
+        UserDefaults.standard.set(mode.rawValue, forKey: TamixTrackOptions.pictureKey)
+        chosenOnStream = engine.streams
+        picture = mode
+        if size.width > 0, size.height > 0 { screen = size }
+        apply()
+    }
+
+    private func decide() {
+        if chosenOnStream != engine.streams {
+            let stored = UserDefaults.standard.string(forKey: TamixTrackOptions.pictureKey)
+                .flatMap { TamixPicture(rawValue: $0) }
+            picture = TamixPictureRule.decide(
+                stored: stored,
+                tablet: UIDevice.current.userInterfaceIdiom != .phone,
+                screenRatio: screen.height > 0 ? Double(screen.width / screen.height) : 0,
+                // Until this stream's is known, the last one's: most channels share it.
+                videoRatio: engine.lastVideoRatio
+            )
+        }
+        apply()
+    }
+
+    /// iOS crops to the screen's shape: never with a size not yet laid out.
+    private func apply() {
+        guard screen.width > 0, screen.height > 0,
+              appliedPicture != picture || appliedScreen != screen else { return }
+        appliedPicture = picture
+        appliedScreen = screen
         engine.setPicture(picture, screen: screen)
     }
 
@@ -64,8 +118,7 @@ final class TamixTrackOptions {
     private func pictures(_ screen: CGSize, _ onChange: @escaping () -> Void) -> [TamixOptionsPanel.Option] {
         TamixPicture.allCases.map { mode in
             TamixOptionsPanel.Option(label: TamixTrackOptions.label(mode), chosen: mode == picture) { [weak self] in
-                self?.picture = mode
-                self?.applyPicture(screen: screen)
+                self?.choose(mode, screen: screen)
                 onChange()
             }
         }

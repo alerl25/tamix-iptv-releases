@@ -7,6 +7,9 @@ final class TamixPlayerScreen: UIView {
 
     let closeButton = TamixUi.iconButton("xmark", TamixPlayerText.close)
     let optionsButton = TamixUi.iconButton("slider.horizontal.3", TamixPlayerText.options)
+    /// Whole picture or screen filled, in one tap; also in live, where the
+    /// options button above is hidden (the banner has its own).
+    let pictureButton = TamixUi.iconButton("aspectratio", TamixPlayerText.resize)
     let overlay = TamixLiveOverlay()
     let film = TamixFilmControls()
     let message = TamixMessageView()
@@ -14,6 +17,8 @@ final class TamixPlayerScreen: UIView {
 
     private let topBar = UIView()
     private let title = TamixUi.label(17, .semibold)
+    private let actions = TamixUi.stack(.horizontal, spacing: 4, alignment: .center)
+    private let feedback = TamixFeedbackView()
     private let spinner = UIActivityIndicatorView(style: .large)
     private weak var picture: UIView?
     private var hideTimer: Timer?
@@ -29,8 +34,10 @@ final class TamixPlayerScreen: UIView {
         spinner.translatesAutoresizingMaskIntoConstraints = false
         topBar.translatesAutoresizingMaskIntoConstraints = false
         let shade = TamixShade(darkAtTop: true)
-        [shade, closeButton, title, optionsButton].forEach(topBar.addSubview)
-        [spinner, film, overlay, topBar, message, options].forEach(addSubview)
+        // A hidden button leaves no gap: the stack closes up.
+        [pictureButton, optionsButton].forEach(actions.addArrangedSubview)
+        [shade, closeButton, title, actions].forEach(topBar.addSubview)
+        [spinner, film, overlay, topBar, message, feedback, options].forEach(addSubview)
 
         let guide = safeAreaLayoutGuide
         NSLayoutConstraint.activate([
@@ -58,9 +65,12 @@ final class TamixPlayerScreen: UIView {
             closeButton.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 12),
             title.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
             title.leadingAnchor.constraint(equalTo: closeButton.trailingAnchor, constant: 8),
-            title.trailingAnchor.constraint(lessThanOrEqualTo: optionsButton.leadingAnchor, constant: -8),
-            optionsButton.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
-            optionsButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
+            title.trailingAnchor.constraint(lessThanOrEqualTo: actions.leadingAnchor, constant: -8),
+            actions.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
+            actions.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
+
+            feedback.centerXAnchor.constraint(equalTo: centerXAnchor),
+            feedback.topAnchor.constraint(equalTo: guide.topAnchor, constant: 72),
 
             message.centerXAnchor.constraint(equalTo: centerXAnchor),
             message.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -159,9 +169,15 @@ final class TamixPlayerScreen: UIView {
         hideTimer = timer
     }
 
+    /// A brief word over the picture (the mode a pinch chose), like Android's.
+    func showFeedback(_ text: String) {
+        feedback.show(text)
+    }
+
     func tearDown() {
         hideTimer?.invalidate()
         hideTimer = nil
+        feedback.hide()
         message.clear()
         options.close()
     }

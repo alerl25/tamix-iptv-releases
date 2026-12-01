@@ -8,6 +8,7 @@ extension TamixPlayerViewController: UIGestureRecognizerDelegate {
     func wireControls() {
         screen.closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
         screen.optionsButton.addTarget(self, action: #selector(optionsTapped), for: .touchUpInside)
+        screen.pictureButton.addTarget(self, action: #selector(pictureTapped), for: .touchUpInside)
         screen.overlay.optionsButton.addTarget(self, action: #selector(optionsTapped), for: .touchUpInside)
         screen.overlay.previousButton.addTarget(self, action: #selector(previousTapped), for: .touchUpInside)
         screen.overlay.nextButton.addTarget(self, action: #selector(nextTapped), for: .touchUpInside)
@@ -33,6 +34,11 @@ extension TamixPlayerViewController: UIGestureRecognizerDelegate {
             swipe.delegate = self
             screen.addGestureRecognizer(swipe)
         }
+        // Two fingers: the taps and swipes above all want one, so they never
+        // compete with it (and nothing waits for it to fail).
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
+        pinch.delegate = self
+        screen.addGestureRecognizer(pinch)
     }
 
     /// Buttons, the time bar and the options keep their own touches.
@@ -88,6 +94,22 @@ extension TamixPlayerViewController: UIGestureRecognizerDelegate {
         }
     }
 
+    /// Like Android: opening fills the screen, closing shows the whole picture.
+    @objc private func pinched(_ sender: UIPinchGestureRecognizer) {
+        guard sender.state == .ended, !screen.options.isOpen, !screen.message.showingFailure else { return }
+        if sender.scale > 1.15, !trackOptions.filled {
+            setFill(true)
+        } else if sender.scale < 0.87, trackOptions.filled {
+            setFill(false)
+        }
+    }
+
+    /// The same setting as «Imagen» in the options, remembered too.
+    private func setFill(_ fill: Bool) {
+        trackOptions.choose(fill ? .zoom : .fit, screen: view.bounds.size)
+        screen.showFeedback(fill ? TamixPlayerText.fillScreen : TamixPlayerText.wholePicture)
+    }
+
     private func side(of sender: UIGestureRecognizer) -> Int {
         sender.location(in: screen).x < screen.bounds.midX ? -1 : 1
     }
@@ -97,6 +119,12 @@ extension TamixPlayerViewController: UIGestureRecognizerDelegate {
     @objc private func closeTapped() { close(reason: "user") }
 
     @objc private func optionsTapped() { openOptions() }
+
+    @objc private func pictureTapped() {
+        setFill(!trackOptions.filled)
+        // The tap counts as use: the controls stay up their usual time from it.
+        screen.scheduleHide(stay: !request.isLive && stream.paused)
+    }
 
     @objc private func previousTapped() { step(-1) }
 

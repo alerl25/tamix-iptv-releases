@@ -9,10 +9,6 @@ protocol TamixVlcEngineOwner: AnyObject {
     func engineFailed(httpStatus: Int, connectionFailed: Bool)
 }
 
-enum TamixPicture: CaseIterable {
-    case fit, zoom, fill
-}
-
 struct TamixTrack {
     let id: Int32
     let name: String
@@ -36,6 +32,13 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
     private let canvas = UIView()
     weak var owner: TamixVlcEngineOwner?
     private(set) var isOpen = false
+    /// Goes up with every stream opened.
+    private(set) var streams = 0
+    /// Width / height of the last video whose size VLC told (0: none yet).
+    private(set) var lastVideoRatio: Double = 0
+    /// Once per stream, when the size of its video is first known.
+    var onVideoRatio: ((Double) -> Void)?
+    private var ratioKnown = false
 
     private let player = VLCMediaPlayer()
     private let log = TamixVlcLog()
@@ -66,6 +69,8 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
         media = next
         player.media = next
         log.reset()
+        streams += 1
+        ratioKnown = false
         // Whatever the old stream left in the main queue runs before this.
         let mine = generation
         DispatchQueue.main.async { [weak self] in
@@ -174,12 +179,25 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
         free(ratio)
     }
 
+    /// The source size of the video (crop and aspect settings do not change
+    /// it; nor does it apply a non-square pixel shape, so anamorphic SD reads
+    /// as ~1.25 and is shown whole).
+    private func reportVideoRatio() {
+        guard !ratioKnown else { return }
+        let size = player.videoSize
+        guard size.width > 0, size.height > 0 else { return }
+        ratioKnown = true
+        lastVideoRatio = Double(size.width / size.height)
+        onVideoRatio?(lastVideoRatio)
+    }
+
     // MARK: - VLCMediaPlayerDelegate
 
     func mediaPlayerStateChanged(_ aNotification: Notification) {
         guard armed else { return }
         switch player.state {
         case .playing, .paused:
+            reportVideoRatio()
             owner?.enginePlayingChanged()
         case .ended, .stopped:
             // `stopped` unasked: VLC's input died without saying `ended`.
@@ -193,6 +211,7 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
 
     func mediaPlayerTimeChanged(_ aNotification: Notification) {
         guard armed else { return }
+        reportVideoRatio()
         owner?.engineTime(Int64(player.time.intValue))
     }
 }
