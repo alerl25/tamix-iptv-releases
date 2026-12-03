@@ -52,6 +52,11 @@ extension TamixPlayerViewController: UIGestureRecognizerDelegate {
         if let tap = gestureRecognizer as? UITapGestureRecognizer, tap.numberOfTapsRequired == 2 {
             return !request.isLive
         }
+        // Live has no swipe either: a channel changes only with its own
+        // «previous» and «next» buttons, never by brushing the screen.
+        if gestureRecognizer is UISwipeGestureRecognizer {
+            return !request.isLive
+        }
         return true
     }
 
@@ -86,10 +91,10 @@ extension TamixPlayerViewController: UIGestureRecognizerDelegate {
     }
 
     @objc private func swiped(_ sender: UISwipeGestureRecognizer) {
-        guard !screen.options.isOpen else { return }
-        if request.isLive {
-            step(sender.direction == .up ? 1 : -1)
-        } else if sender.direction == .down {
+        // Live never changes channel by swiping (the recogniser does not even
+        // receive the touch); only a film closes with a swipe down.
+        guard !screen.options.isOpen, !request.isLive else { return }
+        if sender.direction == .down {
             close(reason: "user")
         }
     }

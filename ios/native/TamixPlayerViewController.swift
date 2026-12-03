@@ -164,14 +164,31 @@ final class TamixPlayerViewController: UIViewController {
         let position = stream.positionMs
         let duration = stream.durationMs
         let played = stream.playedMs
+        let antifreeze = request.isLive ? stream.antifreezeSummary() : nil
         stream.release()
         screen.tearDown()
-        emit("closed", [
+        var closing: [String: Any] = [
             "reason": reason,
             "positionMs": Double(position),
             "durationMs": Double(duration),
             "playedMs": played,
-        ])
+        ]
+        // What the live antifreeze counted (no screen shows it): extra to the
+        // contract, which the web may ignore.
+        if let stats = antifreeze {
+            closing["antifreeze"] = [
+                "stalls": stats.stalls,
+                "stalledMs": stats.stalledMs,
+                "pushes": stats.pushes,
+                "reloads": stats.reloads,
+                "switches": stats.switches,
+                "bufferLevel": stats.bufferLevel,
+                "lostPictures": stats.lostPictures,
+                "corruptedPackets": stats.corruptedPackets,
+                "discontinuities": stats.discontinuities,
+            ] as [String: Any]
+        }
+        emit("closed", closing)
         if presentingViewController != nil {
             dismiss(animated: true) { self.finishDismiss() }
         } else {
