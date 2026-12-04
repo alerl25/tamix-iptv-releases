@@ -3,7 +3,8 @@
 The iPhone app is the same web app as Android, inside a Capacitor shell, with one native addition: a full-screen VLC player (MobileVLCKit), so live MPEG-TS channels and MKV films play as they do on Android.
 
 - `TamixPlayerPlugin.swift` + `TamixPlayerViewController.swift`: the `TamixPlayer` plugin, the same contract as Android's (`libs/ui/playback/src/lib/native-android-player/native-player.types.ts`).
-- `TamixVlcEngine.swift`: the app's only VLC player. Reusing it is what closes one connection before opening the next; never create a second one.
+- `TamixVlcEngine.swift`: the app's VLC player. Reusing it is what closes one connection before opening the next. A second `VLCMediaPlayer` exists only for Picture in Picture (below) and the two never play at once: the engine stops one, waits for its `.stopped` (1.5 s at most) and only then opens the other.
+- `TamixPipRules.swift`, `TamixPipBridge.h/.m`, `TamixPipController.swift`, `TamixPlayerPip.swift`, `TamixApp-Bridging-Header.h`: Picture in Picture (below).
 - `TamixStream.swift` + `TamixPlaybackRules.swift` + `TamixSignalClock.swift`: opening, reconnecting, why a stream stopped and what to do when a live signal stops (the antifreeze, below). `TamixZapController.swift`: channel changes, answered by the web.
 - `TamixPlayerScreen.swift`, `TamixLiveOverlay.swift`, `TamixPlayerUi.swift`, `TamixTrackOptions.swift`, `TamixPlayerGestures.swift`, `TamixPlayerText.swift`: views, gestures and texts (Spanish and English).
 - `TamixPictureRule.swift`: which «Imagen» mode a stream gets (Foundation only; Android's `TamixPictureRule.java` line for line, tested there).
@@ -25,6 +26,18 @@ The picture is never reloaded while VLC's cache still serves it. VLC 3.0.x only 
 Nothing of this shows on screen: it is logged as `[antifreeze]` and the `closed` event carries an `antifreeze` object (`stalls`, `stalledMs`, `pushes`, `reloads`, `switches`, `bufferLevel`, `lostPictures`, `corruptedPackets`, `discontinuities`; libvlc may leave the last two at 0 outside stream output).
 
 It could not be built or run on the machine that wrote it (no Swift). `tests/main.swift` checks `TamixLiveRecovery` on a Mac, or with any Swift toolchain (command at the top of the file); it sits in a subfolder because `prepare.rb` adds every `*.swift` of this folder to the app.
+
+## Picture in Picture
+
+MobileVLCKit 3.6 (VLC 3.0.x) has no Picture in Picture API and exposes neither a layer nor the decoded pictures. So the PiP mode changes how a stream is drawn, not the engine:
+
+- The viewer taps the PiP button of the player (shown only when `AVPictureInPictureController.isPictureInPictureSupported()` and libvlc gave the second player). The stream is reopened in the `.pip` render: `TamixPipBridge` (the only Objective-C file, the only place that touches libvlc's C API) makes a `libvlc_media_player_t` with `libvlc_media_player_new`, sets the video callbacks (`libvlc_video_set_callbacks`, `libvlc_video_set_format_callbacks`: libvlc's `vmem`, present in the MobileVLCKit binary) and wraps it in a `VLCMediaPlayer` (`initWithLibVLCInstance:andLibrary:`). VLC converts every picture to BGRA, at most 1280 wide (`TamixPipRules.targetSize`), into a pool of `CVPixelBuffer` (IOSurface).
+- `TamixPipController` turns each buffer into a `CMSampleBuffer` (display immediately) for an `AVSampleBufferDisplayLayer` and hands that layer to `AVPictureInPictureController` (content source with a playback delegate). The window opens by itself once iOS finds the layer playing; leaving the app (`willResignActive`) tries to open it if the pictures already come to the layer. The app also needs `UIBackgroundModes: audio` (`prepare.rb`) and the `.playback` audio session (already set by `lifecycle.activateAudio`).
+- A live channel is `requiresLinearPlayback` with an unbounded time range; its «pause» closes the connection (as an interruption of the sound does) and «play» opens it again. A film has its real range, a synced timebase and skips of ten seconds (`TamixPipRules.skipTarget`).
+- One connection: the provider's account allows one, so the normal player and the PiP player are never open together (the handover above). The antifreeze counts the pictures the bridge delivered (`TamixPipRules.frames`) because VLC's own counter may not move when its pictures go to a callback.
+- Tapping the window brings back the full-screen picture (normal render again); closing it closes the player and frees the connection. If the window does not open in 10 s the viewer is told («No se ha podido abrir la imagen en imagen») and the normal render comes back. In the background the stream is kept only while the window is on screen.
+
+What is checked: `tests/main.swift` (the rules), and the compile of every file against MobileVLCKit on the macOS runner (workflow `ios.yml`). What could NOT be checked without an iPhone: that the window opens and holds, the handover timing between the two players, the CPU and battery cost of the BGRA conversion, `videoSize` and the picture counters in this mode, and that the audio keeps going when the app is in the background.
 
 ## Build (free, no Mac)
 

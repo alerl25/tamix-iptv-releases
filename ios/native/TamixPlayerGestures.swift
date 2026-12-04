@@ -9,6 +9,7 @@ extension TamixPlayerViewController: UIGestureRecognizerDelegate {
         screen.closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
         screen.optionsButton.addTarget(self, action: #selector(optionsTapped), for: .touchUpInside)
         screen.pictureButton.addTarget(self, action: #selector(pictureTapped), for: .touchUpInside)
+        screen.pipButton.addTarget(self, action: #selector(pipTapped), for: .touchUpInside)
         screen.overlay.optionsButton.addTarget(self, action: #selector(optionsTapped), for: .touchUpInside)
         screen.overlay.previousButton.addTarget(self, action: #selector(previousTapped), for: .touchUpInside)
         screen.overlay.nextButton.addTarget(self, action: #selector(nextTapped), for: .touchUpInside)
@@ -210,6 +211,7 @@ final class TamixPlayerLifecycle {
 
     init(_ player: TamixPlayerViewController) {
         self.player = player
+        observe(UIApplication.willResignActiveNotification) { me, _ in me.player?.pipLeaving() }
         observe(UIApplication.didEnterBackgroundNotification) { me, _ in me.enteredBackground() }
         observe(UIApplication.willEnterForegroundNotification) { me, _ in me.enteringForeground() }
         observe(AVAudioSession.interruptionNotification) { me, note in me.interrupted(note) }
@@ -244,6 +246,8 @@ final class TamixPlayerLifecycle {
 
     private func enteredBackground() {
         inBackground = true
+        // The window of Picture in Picture keeps showing the stream.
+        if let player = player, !TamixPipRules.closesInBackground(pipActive: player.pipActive) { return }
         // iOS freezes the app at once: give VLC the time to close the connection.
         endClosingTask()
         closingTask = UIApplication.shared.beginBackgroundTask { [weak self] in self?.endClosingTask() }
@@ -269,7 +273,7 @@ final class TamixPlayerLifecycle {
     }
 
     private func interrupted(_ note: Notification) {
-        guard !inBackground, let player = player,
+        guard let player = player, !inBackground || player.pipActive,
               let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         if type == .began {
@@ -290,7 +294,7 @@ final class TamixPlayerLifecycle {
     }
 
     private func routeChanged(_ note: Notification) {
-        guard !inBackground,
+        guard !inBackground || player?.pipActive == true,
               let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
               AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable else { return }
         player?.soundLost()

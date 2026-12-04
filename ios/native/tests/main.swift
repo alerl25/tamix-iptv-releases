@@ -1,8 +1,9 @@
-// Checks of the live antifreeze (TamixLiveRecovery), which is Foundation only.
+// Checks of the live antifreeze (TamixLiveRecovery) and of the decisions of
+// Picture in Picture (TamixPipRules), which are Foundation only.
 // They live in a subfolder because prepare.rb adds every *.swift of this
 // folder to the app. On a Mac (or any Swift toolchain), from this folder:
 //
-//   swiftc -swift-version 5 -o /tmp/tamix-recovery TamixSignalClock.swift tests/main.swift && /tmp/tamix-recovery
+//   swiftc -swift-version 5 -o /tmp/tamix-recovery TamixSignalClock.swift TamixPipRules.swift tests/main.swift && /tmp/tamix-recovery
 //
 // Exit code 0 when everything holds. Same scenarios as Android's
 // TamixSignalWatchdogTest and the web's live-signal-watchdog spec.
@@ -480,6 +481,109 @@ testAFrozenPictureWithSoundAndDataIsStillAStop()
 testAnAudioOnlyChannelIsJudgedByItsTime()
 testALongGapMeansTheScreenWasAway()
 testBufferingAfterPlayingIsOneStall()
+
+// MARK: - Picture in Picture
+
+func testPipSizeKeepsTheShapeAndNeverGrows() {
+    var size = TamixPipRules.targetSize(sourceWidth: 1920, sourceHeight: 1080)
+    expect(size.width == 1280 && size.height == 720, "1080p is brought to 1280x720: \(size)")
+    size = TamixPipRules.targetSize(sourceWidth: 1280, sourceHeight: 720)
+    expect(size.width == 1280 && size.height == 720, "720p is left: \(size)")
+    size = TamixPipRules.targetSize(sourceWidth: 640, sourceHeight: 360)
+    expect(size.width == 640 && size.height == 360, "a small picture does not grow: \(size)")
+    size = TamixPipRules.targetSize(sourceWidth: 3840, sourceHeight: 2160)
+    expect(size.width == 1280 && size.height == 720, "4K is brought down: \(size)")
+    size = TamixPipRules.targetSize(sourceWidth: 720, sourceHeight: 576)
+    expect(size.width == 720 && size.height == 576, "SD is left: \(size)")
+}
+
+func testPipSizeIsEvenAndHasAFloor() {
+    var size = TamixPipRules.targetSize(sourceWidth: 1281, sourceHeight: 721)
+    expect(size.width % 2 == 0 && size.height % 2 == 0, "even sides: \(size)")
+    size = TamixPipRules.targetSize(sourceWidth: 1919, sourceHeight: 1079)
+    expect(size.width % 2 == 0 && size.height % 2 == 0, "even sides after scaling: \(size)")
+    size = TamixPipRules.targetSize(sourceWidth: 4, sourceHeight: 2)
+    expect(size.width >= TamixPipRules.minSide && size.height >= TamixPipRules.minSide, "a floor: \(size)")
+    // A picture taller than wide keeps its shape.
+    size = TamixPipRules.targetSize(sourceWidth: 1500, sourceHeight: 3000)
+    expect(size.width == 1280 && size.height == 2560, "portrait: \(size)")
+}
+
+func testPipSizeWhenTheSourceIsUnknown() {
+    let size = TamixPipRules.targetSize(sourceWidth: 0, sourceHeight: 0)
+    expect(size.width == 1280 && size.height == 720, "16:9 until the size is known: \(size)")
+    let other = TamixPipRules.targetSize(sourceWidth: 0, sourceHeight: 100, maxWidth: 640)
+    expect(other.width == 640 && other.height == 360, "own limit: \(other)")
+}
+
+func testTheAntifreezeSeesTheRightPictureCounter() {
+    expect(TamixPipRules.frames(render: .normal, vlc: 120, delivered: 5) == 120, "normal: VLC's")
+    expect(TamixPipRules.frames(render: .normal, vlc: nil, delivered: 5) == nil, "normal: VLC says nothing")
+    expect(TamixPipRules.frames(render: .pip, vlc: 0, delivered: 77) == 77, "PiP: the ones handed over")
+    expect(TamixPipRules.frames(render: .pip, vlc: nil, delivered: 0) == 0, "PiP: none yet")
+}
+
+/// A live channel in the PiP mode whose counter moves is never read as a stop.
+func testAMovingPipCounterKeepsTheAntifreezeQuiet() {
+    var r = opened()
+    var delivered: Int64 = 0
+    for t in 1...12 {
+        delivered += 25
+        let frames = TamixPipRules.frames(render: .pip, vlc: 0, delivered: delivered)
+        let verdict = feed(&r, TimeInterval(t), pos: Int64(t) * 1000, frames: frames, bytes: Int64(t) * 400_000)
+        expect(verdict == .wait, "second \(t): \(verdict)")
+    }
+}
+
+func testWhatThePipWindowAsksOfALiveChannel() {
+    expect(TamixPipRules.playback(setPlaying: false, live: true, active: true) == .stopLive, "pause stops live")
+    expect(TamixPipRules.playback(setPlaying: true, live: true, active: false) == .restartLive, "play opens it")
+    expect(TamixPipRules.playback(setPlaying: true, live: true, active: true) == .none, "already playing")
+    expect(TamixPipRules.playback(setPlaying: false, live: true, active: false) == .none, "already stopped")
+}
+
+func testWhatThePipWindowAsksOfAFilm() {
+    expect(TamixPipRules.playback(setPlaying: false, live: false, active: true) == .pause, "pause")
+    expect(TamixPipRules.playback(setPlaying: true, live: false, active: true) == .resume, "resume")
+    expect(TamixPipRules.playback(setPlaying: true, live: false, active: false) == .resume, "resume when paused")
+}
+
+func testSkippingInTheWindowStaysInsideTheFilm() {
+    expect(TamixPipRules.skipTarget(positionMs: 60_000, durationMs: 600_000, deltaMs: 10_000) == 70_000, "forward")
+    expect(TamixPipRules.skipTarget(positionMs: 60_000, durationMs: 600_000, deltaMs: -10_000) == 50_000, "back")
+    expect(TamixPipRules.skipTarget(positionMs: 5_000, durationMs: 600_000, deltaMs: -10_000) == 0, "not before the start")
+    expect(TamixPipRules.skipTarget(positionMs: 599_000, durationMs: 600_000, deltaMs: 10_000) == 598_000, "not past the end")
+    expect(TamixPipRules.skipTarget(positionMs: 5_000, durationMs: -1, deltaMs: 10_000) == 15_000, "unknown length")
+    expect(TamixPipRules.skipTarget(positionMs: 1_000, durationMs: -1, deltaMs: -10_000) == 0, "unknown length, start")
+}
+
+func testWhenPipIsOfferedAndStartedAndKept() {
+    expect(TamixPipRules.shouldOffer(systemSupported: true, bridgeAvailable: true), "offered")
+    expect(!TamixPipRules.shouldOffer(systemSupported: false, bridgeAvailable: true), "iOS says no")
+    expect(!TamixPipRules.shouldOffer(systemSupported: true, bridgeAvailable: false), "no player from libvlc")
+    expect(TamixPipRules.shouldStartOnLeave(render: .pip, playing: true, alreadyActive: false), "starts on leaving")
+    expect(!TamixPipRules.shouldStartOnLeave(render: .normal, playing: true, alreadyActive: false), "normal render: never")
+    expect(!TamixPipRules.shouldStartOnLeave(render: .pip, playing: false, alreadyActive: false), "nothing playing")
+    expect(!TamixPipRules.shouldStartOnLeave(render: .pip, playing: true, alreadyActive: true), "already open")
+    expect(TamixPipRules.closesInBackground(pipActive: false), "without a window the connection goes")
+    expect(!TamixPipRules.closesInBackground(pipActive: true), "with a window it stays")
+}
+
+func testHowAPipWindowEnds() {
+    expect(TamixPipRules.exit(restoreAsked: true) == .restore, "tapped: back to the app")
+    expect(TamixPipRules.exit(restoreAsked: false) == .closed, "closed: the player closes")
+}
+
+testPipSizeKeepsTheShapeAndNeverGrows()
+testPipSizeIsEvenAndHasAFloor()
+testPipSizeWhenTheSourceIsUnknown()
+testTheAntifreezeSeesTheRightPictureCounter()
+testAMovingPipCounterKeepsTheAntifreezeQuiet()
+testWhatThePipWindowAsksOfALiveChannel()
+testWhatThePipWindowAsksOfAFilm()
+testSkippingInTheWindowStaysInsideTheFilm()
+testWhenPipIsOfferedAndStartedAndKept()
+testHowAPipWindowEnds()
 
 print("\(checks) checks, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

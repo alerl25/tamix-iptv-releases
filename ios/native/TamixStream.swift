@@ -50,6 +50,10 @@ final class TamixStream: TamixVlcEngineOwner {
     /// Closed because nobody watches; opens again on the way back.
     private var suspended = false
     private(set) var paused = false
+    /// How the picture reaches the screen. Picture in Picture changes it
+    /// (`setRender`); it stays through reconnections and channel changes, and
+    /// the player puts it back when PiP ends.
+    var render: TamixRender = .normal
     private var everPlayed = false
     private var failureReported = false
     /// Closed after the report: the account's connection is the web's to use.
@@ -125,7 +129,18 @@ final class TamixStream: TamixVlcEngineOwner {
         recovery.opened(uptime)
         paused = false
         host?.streamWaiting()
-        engine.open(request, atMs: request.isLive ? 0 : positionMs, cachingMs: caching)
+        engine.open(request, atMs: request.isLive ? 0 : positionMs, cachingMs: caching, render: render)
+    }
+
+    /// Changes how the picture is shown: the stream in the engine opens again
+    /// in the other player (a film where it was, a live channel at its edge).
+    /// Nothing is opened for a stream that is closed or paused: the next
+    /// opening uses the new render.
+    func setRender(_ next: TamixRender) {
+        guard render != next else { return }
+        render = next
+        guard engine.owner === self, request != nil, engine.isOpen else { return }
+        self.open()
     }
 
     /// The viewer asked again: the whole budget of attempts is back.

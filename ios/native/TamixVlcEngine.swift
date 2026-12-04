@@ -1,3 +1,4 @@
+import CoreVideo
 import Foundation
 import MobileVLCKit
 import UIKit
@@ -29,10 +30,15 @@ struct TamixTrack {
     let name: String
 }
 
-/// The app's only VLC player. VLCKit 3.6 stops asynchronously, but one player
+/// The app's VLC player. VLCKit 3.6 stops asynchronously, but one player
 /// closes its old connection completely before opening the next (libvlc's
 /// worker thread): two players would overlap, and the account admits one
 /// connection. It is never released: VLCKit asserts it has stopped first.
+///
+/// There is a second one, idle until the viewer asks for Picture in Picture
+/// (`render == .pip`, TamixPipBridge): it hands its pictures to the app
+/// instead of drawing them. They never play together: a change of player
+/// first stops the old one and waits for its `stopped` before opening the new.
 ///
 /// Main thread only. VLCKit delivers its events there too, asynchronously.
 final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
@@ -55,12 +61,36 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
     var onVideoRatio: ((Double) -> Void)?
     private var ratioKnown = false
 
-    private let player = VLCMediaPlayer()
+    /// The player VLC draws with (the default).
+    private let normalPlayer = VLCMediaPlayer()
+    /// The player whose pictures go to the app; nil if libvlc could not make it.
+    private var bridge: TamixPipBridge?
+    private(set) var render: TamixRender = .normal
+    /// The player of the stream in the engine.
+    private var player: VLCMediaPlayer { (render == .pip ? bridge?.player : nil) ?? normalPlayer }
     private let log = TamixVlcLog()
     private var media: VLCMedia?
     private var generation = 0
     /// False while events of the previous stream may still be queued.
     private var armed = false
+    /// The player asked to stop whose `stopped` has not come yet.
+    private var stopping: VLCMediaPlayer?
+    /// What waits for it (a change of player).
+    private var handover: (() -> Void)?
+    private var handoverTimeout: DispatchWorkItem?
+    /// The longest wait for a `stopped` event before opening anyway.
+    private static let handoverLimit: TimeInterval = 1.5
+
+    /// Whether the pictures can go to the app at all (Picture in Picture).
+    var canRenderToApp: Bool { bridge != nil }
+    private let sinkLock = NSLock()
+    private var sink: ((CVPixelBuffer) -> Void)?
+    /// What takes the pictures of the PiP mode; called on VLC's video thread.
+    func setPictureSink(_ next: ((CVPixelBuffer) -> Void)?) {
+        sinkLock.lock()
+        sink = next
+        sinkLock.unlock()
+    }
 
     override private init() {
         super.init()
@@ -70,21 +100,90 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
         canvas.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         surface.addSubview(canvas)
         // Errors only, and into memory: VLC's messages can hold the address.
-        let library = player.libraryInstance
+        let library = normalPlayer.libraryInstance
         library.debugLoggingTarget = log
         library.debugLoggingLevel = 0
-        player.delegate = self
-        player.drawable = canvas
+        normalPlayer.delegate = self
+        normalPlayer.drawable = canvas
+        makeBridge(library)
+    }
+
+    private func makeBridge(_ library: VLCLibrary) {
+        guard let made = TamixPipBridge(library: library) else { return }
+        made.targetSize = { width, height in
+            let size = TamixPipRules.targetSize(sourceWidth: Int(width), sourceHeight: Int(height))
+            return CGSize(width: size.width, height: size.height)
+        }
+        made.onFrame = { [weak self] buffer in
+            guard let self = self else { return }
+            self.sinkLock.lock()
+            let take = self.sink
+            self.sinkLock.unlock()
+            take?(buffer)
+        }
+        made.onSource = { [weak self] width, height in
+            DispatchQueue.main.async { self?.pipSourceKnown(width: Int(width), height: Int(height)) }
+        }
+        made.player.delegate = self
+        bridge = made
     }
 
     /// `cachingMs`: the `network-caching` of a live channel (TamixLiveRecovery).
-    func open(_ request: TamixPlayRequest, atMs: Int64, cachingMs: Int) {
+    /// `render`: how the picture reaches the screen; another one than the
+    /// stream in the engine has changes the player (see the class comment).
+    func open(_ request: TamixPlayRequest, atMs: Int64, cachingMs: Int, render wanted: TamixRender = .normal) {
         disarm()
-        player.stop()
+        cancelHandover()
+        let next: TamixRender = wanted == .pip && bridge != nil ? .pip : .normal
+        let old = player
+        if next == render {
+            old.stop()
+            begin(request, atMs: atMs, cachingMs: cachingMs)
+            return
+        }
+        // Another player: this one closes its connection first.
+        let busy = isOpen || stopping === old || !TamixVlcEngine.isStopped(old)
+        old.stop()
+        stopping = old
+        media = nil
+        render = next
+        isOpen = true
+        guard busy else {
+            begin(request, atMs: atMs, cachingMs: cachingMs)
+            return
+        }
+        handover = { [weak self] in self?.begin(request, atMs: atMs, cachingMs: cachingMs) }
+        let timeout = DispatchWorkItem { [weak self] in self?.runHandover() }
+        handoverTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + TamixVlcEngine.handoverLimit, execute: timeout)
+    }
+
+    private static func isStopped(_ player: VLCMediaPlayer) -> Bool {
+        player.state == .stopped || player.state == .ended || player.state == .error
+    }
+
+    private func cancelHandover() {
+        handover = nil
+        handoverTimeout?.cancel()
+        handoverTimeout = nil
+    }
+
+    private func runHandover() {
+        handoverTimeout?.cancel()
+        handoverTimeout = nil
+        let run = handover
+        handover = nil
+        run?()
+    }
+
+    /// Opens the stream in the player of the current render.
+    private func begin(_ request: TamixPlayRequest, atMs: Int64, cachingMs: Int) {
+        if stopping === player { stopping = nil }
         let next = makeMedia(request, atMs: atMs, cachingMs: cachingMs)
         media = next
         player.media = next
         log.reset()
+        bridge?.resetCount()
         streams += 1
         ratioKnown = false
         // Whatever the old stream left in the main queue runs before this.
@@ -100,10 +199,13 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
     /// Closes the connection.
     func close() {
         disarm()
+        cancelHandover()
         media = nil
         guard isOpen else { return }
         isOpen = false
-        player.stop()
+        let current = player
+        stopping = current
+        current.stop()
     }
 
     private func disarm() {
@@ -167,8 +269,12 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
     var counters: TamixVlcCounters? {
         guard isOpen, let media = media else { return nil }
         let stats = media.statistics
+        // In the PiP mode VLC's own picture counter may not move: the antifreeze
+        // counts the pictures the app was handed instead.
+        let frames = TamixPipRules.frames(
+            render: render, vlc: Int64(stats.displayedPictures), delivered: bridge?.framesDelivered ?? 0)
         return TamixVlcCounters(
-            frames: Int64(stats.displayedPictures),
+            frames: frames ?? 0,
             bytes: Int64(max(stats.readBytes, stats.demuxReadBytes)),
             lost: Int64(stats.lostPictures),
             corrupted: Int64(stats.demuxCorrupted),
@@ -219,8 +325,9 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
 
     func setPicture(_ picture: TamixPicture, screen: CGSize) {
         guard let ratio = strdup("\(max(1, Int(screen.width))):\(max(1, Int(screen.height)))") else { return }
-        player.videoAspectRatio = picture == .fill ? ratio : nil
-        player.videoCropGeometry = picture == .zoom ? ratio : nil
+        // Only the picture VLC draws itself: the PiP window has its own shape.
+        normalPlayer.videoAspectRatio = picture == .fill ? ratio : nil
+        normalPlayer.videoCropGeometry = picture == .zoom ? ratio : nil
         // libvlc keeps its own copy.
         free(ratio)
     }
@@ -230,16 +337,31 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
     /// as ~1.25 and is shown whole).
     private func reportVideoRatio() {
         guard !ratioKnown else { return }
-        let size = player.videoSize
+        var size = player.videoSize
+        if render == .pip, let known = bridge?.sourceSize, known.width > 0, known.height > 0 { size = known }
         guard size.width > 0, size.height > 0 else { return }
         ratioKnown = true
         lastVideoRatio = Double(size.width / size.height)
         onVideoRatio?(lastVideoRatio)
     }
 
+    /// The PiP player told the size of the source (as `videoSize` may not).
+    private func pipSourceKnown(width: Int, height: Int) {
+        guard armed, render == .pip, width > 0, height > 0 else { return }
+        reportVideoRatio()
+    }
+
     // MARK: - VLCMediaPlayerDelegate
 
     func mediaPlayerStateChanged(_ aNotification: Notification) {
+        if let from = aNotification.object as? VLCMediaPlayer {
+            if from === stopping, TamixVlcEngine.isStopped(from) {
+                stopping = nil
+                if handover != nil { runHandover() }
+            }
+            // The player that is not in use says nothing to anybody.
+            if from !== player { return }
+        }
         guard armed else { return }
         switch player.state {
         case .playing, .paused:
@@ -258,6 +380,7 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
     }
 
     func mediaPlayerTimeChanged(_ aNotification: Notification) {
+        if let from = aNotification.object as? VLCMediaPlayer, from !== player { return }
         guard armed else { return }
         reportVideoRatio()
         owner?.engineTime(Int64(player.time.intValue))

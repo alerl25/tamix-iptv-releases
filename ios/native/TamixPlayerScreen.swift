@@ -10,6 +10,8 @@ final class TamixPlayerScreen: UIView {
     /// Whole picture or screen filled, in one tap; also in live, where the
     /// options button above is hidden (the banner has its own).
     let pictureButton = TamixUi.iconButton("aspectratio", TamixPlayerText.resize)
+    /// The picture in a window over other apps; only where iOS allows it.
+    let pipButton = TamixUi.iconButton("pip.enter", TamixPlayerText.pip)
     let overlay = TamixLiveOverlay()
     let film = TamixFilmControls()
     let message = TamixMessageView()
@@ -35,7 +37,8 @@ final class TamixPlayerScreen: UIView {
         topBar.translatesAutoresizingMaskIntoConstraints = false
         let shade = TamixShade(darkAtTop: true)
         // A hidden button leaves no gap: the stack closes up.
-        [pictureButton, optionsButton].forEach(actions.addArrangedSubview)
+        pipButton.isHidden = !TamixPipController.isSupported
+        [pipButton, pictureButton, optionsButton].forEach(actions.addArrangedSubview)
         [shade, closeButton, title, actions].forEach(topBar.addSubview)
         [spinner, film, overlay, topBar, message, feedback, options].forEach(addSubview)
 

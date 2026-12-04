@@ -23,6 +23,9 @@ enum TamixPlayerText {
     static let pictureFit = pick("Entera", "Whole picture")
     static let pictureZoom = pick("Ampliada, sin bandas", "Zoomed, no bars")
     static let pictureFill = pick("Estirada", "Stretched")
+    static let pip = pick("Imagen en imagen", "Picture in Picture")
+    static let pipFailed = pick(
+        "No se ha podido abrir la imagen en imagen", "Picture in Picture could not be opened")
     static let resize = pick("Ajustar o llenar la pantalla", "Fit or fill the screen")
     static let fillScreen = pick("Llenar la pantalla", "Fill the screen")
     static let wholePicture = pick("Imagen completa", "Whole picture")

@@ -1,10 +1,11 @@
 # Tamix IPTV · iPhone: turns the project `npx cap add ios` generates into
 # Tamix's. Runs on the macOS build machine (GitHub Actions), from the folder
 # that holds `capacitor.config.json`, `ios/` and `native/` (this file's
-# folder). It copies the native Swift files into the app and adds them to its
-# target, points the storyboard at MainViewController (which registers the
-# plugins), lets the app reach providers over http, keeps it landscape and
-# full screen, puts Tamix's icon and adds VLC.
+# folder). It copies the native Swift files (and the one Objective-C bridge to
+# libvlc, with its bridging header) into the app and adds them to its target,
+# points the storyboard at MainViewController (which registers the plugins),
+# lets the app reach providers over http, keeps it landscape and full screen,
+# puts Tamix's icon and adds VLC.
 require 'fileutils'
 require 'json'
 require 'xcodeproj'
@@ -23,6 +24,26 @@ Dir[File.join(native, '*.swift')].sort.each do |source|
   next if group.files.any? { |file| file.path == name }
   target.source_build_phase.add_file_reference(group.new_reference(name))
   puts "added #{name}"
+end
+# The one Objective-C file (TamixPipBridge): the only place that touches
+# libvlc's C API, for Picture in Picture. Swift sees it through the bridging
+# header; the headers are added to the project but not compiled.
+Dir[File.join(native, '*.m')].sort.each do |source|
+  name = File.basename(source)
+  FileUtils.cp(source, File.join(app_dir, name))
+  next if group.files.any? { |file| file.path == name }
+  target.source_build_phase.add_file_reference(group.new_reference(name))
+  puts "added #{name}"
+end
+Dir[File.join(native, '*.h')].sort.each do |header|
+  name = File.basename(header)
+  FileUtils.cp(header, File.join(app_dir, name))
+  next if group.files.any? { |file| file.path == name }
+  group.new_reference(name)
+  puts "added #{name}"
+end
+target.build_configurations.each do |config|
+  config.build_settings['SWIFT_OBJC_BRIDGING_HEADER'] = 'App/TamixApp-Bridging-Header.h'
 end
 project.save
 
@@ -45,6 +66,11 @@ buddy.call('Add :NSAppTransportSecurity dict')
 # URLSession failed with -1022 and no http-only provider could connect.
 buddy.call('Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true') or abort('Info.plist: NSAllowsArbitraryLoads')
 buddy.call('Set :CFBundleDisplayName Tamix IPTV') || buddy.call('Add :CFBundleDisplayName string Tamix IPTV')
+# Picture in Picture needs the app to be allowed to play audio in the
+# background (iOS keeps the window over other apps only then).
+buddy.call('Delete :UIBackgroundModes')
+buddy.call('Add :UIBackgroundModes array') or abort('Info.plist: UIBackgroundModes')
+buddy.call('Add :UIBackgroundModes:0 string audio') or abort('Info.plist: UIBackgroundModes')
 # Files the user downloads show in the Files app.
 buddy.call('Add :UIFileSharingEnabled bool true')
 buddy.call('Add :LSSupportsOpeningDocumentsInPlace bool true')

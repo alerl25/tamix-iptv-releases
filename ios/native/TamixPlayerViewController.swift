@@ -29,16 +29,18 @@ final class TamixPlayerViewController: UIViewController {
     var seekSettling: DispatchWorkItem?
 
     private let emitRaw: Emit
-    private var zapSent = false
+    private(set) var zapSent = false
     /// The web was told this signal failed: its next play may replace it.
     private var signalFailed = false
-    private var webStopped = false
+    private(set) var webStopped = false
     private var handoverEnd: DispatchWorkItem?
     private var zapTimeout: DispatchWorkItem?
     private var ticker: Timer?
     private var lifecycle: TamixPlayerLifecycle?
     private var dismissed = false
     private var dismissWaiters: [() -> Void] = []
+    /// Picture in Picture (TamixPlayerPip.swift); nil until it is first needed.
+    var pip: TamixPipController?
 
     init(request: TamixPlayRequest, emit: @escaping Emit) {
         self.request = request
@@ -161,6 +163,7 @@ final class TamixPlayerViewController: UIViewController {
         zap.cancel()
         dropSeek()
         lifecycle?.stop()
+        pipTearDown()
         let position = stream.positionMs
         let duration = stream.durationMs
         let played = stream.playedMs
@@ -258,6 +261,7 @@ final class TamixPlayerViewController: UIViewController {
         guard !closed else { return }
         // VLC turns this off in every stop, also while it reconnects.
         UIApplication.shared.isIdleTimerDisabled = !stream.paused && !screen.message.showingFailure
+        pipTick()
         if !request.isLive, !seeker.pending, !screen.film.slider.isTracking {
             screen.film.setTime(positionMs: stream.positionMs, durationMs: stream.durationMs)
         }
@@ -346,6 +350,7 @@ final class TamixPlayerViewController: UIViewController {
 
 extension TamixPlayerViewController: TamixStreamHost {
     func streamPlaying(first: Bool) {
+        pipPictureShown()
         screen.setBusy(false)
         if first {
             // What is on screen is not a failure any more.
