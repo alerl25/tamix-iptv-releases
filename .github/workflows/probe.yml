@@ -1,0 +1,25 @@
+name: probe
+on:
+    workflow_dispatch:
+jobs:
+    probe:
+        runs-on: macos-15-intel
+        timeout-minutes: 30
+        steps:
+            - name: MobileVLCKit contents
+              run: |
+                  mkdir p && cd p
+                  printf "platform :ios, '15.0'\ntarget 'X' do\n  pod 'MobileVLCKit', '~> 3.6.0'\nend\n" > Podfile
+                  pod repo update >/dev/null 2>&1 || true
+                  mkdir -p X.xcodeproj
+                  pod install --no-integrate 2>&1 | tail -3 || true
+                  F=$(find . -name MobileVLCKit.framework -maxdepth 4 | head -1)
+                  echo "FRAMEWORK=$F"
+                  ls $F | head; ls $F/Headers | head -80
+                  find $F -name 'libvlc*.h' | head
+                  BIN=$F/MobileVLCKit
+                  file $BIN; ls -la $BIN
+                  for s in libvlc_video_set_callbacks libvlc_video_set_format libvlc_media_player_new libvlc_media_player_new_from_media libvlc_audio_set_callbacks libvlc_video_set_format_callbacks; do printf "%s: " $s; nm -g $BIN 2>/dev/null | grep -c " _$s\$"; done
+                  grep -n "libVLCInstance\|instance\|libvlc" $F/Headers/VLCLibrary.h | head
+                  grep -n "libvlc\|void \*" $F/Headers/VLCMediaPlayer.h | head
+                  grep -rn "PictureInPicture" $F/Headers | head -5
