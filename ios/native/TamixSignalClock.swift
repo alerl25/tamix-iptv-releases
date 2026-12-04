@@ -108,9 +108,8 @@ struct TamixLiveBufferMemory: Equatable {
 /// the price of an unprotected first stretch).
 ///
 /// The picture is never reloaded while VLC's cache still serves it: nothing
-/// here acts on the server closing (the `http-continuous` reading of VLC asks
-/// again inside VLC, the cache playing), only on a picture that has stopped
-/// (and VLC says `.ended` only after its decoders have emptied). A stop whose
+/// here acts on the server closing before VLC says `.ended` (only after its
+/// decoders have emptied), only on a picture that has stopped. A stop whose
 /// data is still arriving is VLC refilling its cache: it is left alone up to
 /// the cache plus `refillMargin`.
 struct TamixLiveRecovery {
@@ -172,11 +171,13 @@ struct TamixLiveRecovery {
     static let raiseOnReload = 2
     /// Playing this long without a stop lowers it one level (never below 0).
     static let calmToLower: TimeInterval = 300
-    /// `:http-continuous` on live channels. In VLC 3.0.x's http access it is
-    /// the live read mode: when the server closes the connection or a read
-    /// fails, it asks for the same address again inside VLC (the cache keeps
-    /// playing meanwhile). Not tried on a device: the switch to turn it off.
-    static let httpContinuous = true
+    /// `:http-continuous` on live channels: OFF. In VLC 3.0.x it makes the http
+    /// access read in its live mode, and measured with libvlc 3.0.21 on real
+    /// channels (4-dic-2026) the player's time, its `displayedPictures` and its
+    /// TimeChanged events then refresh only every 1-4 s (0.3 s without it) while
+    /// the picture itself plays: this watchdog read that as a stop every 2 s
+    /// (nudge, stall count, spinner) and the iPhone cut all the time (0.40.3).
+    static let httpContinuous = false
 
     /// Reloads spent since the budget was last full.
     private(set) var reloads = 0

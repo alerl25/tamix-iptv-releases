@@ -131,11 +131,9 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
         // TamixVlcLog reads) outbids for http://: no effect on live channels.
         // Kept for films, as before.
         media.addOption(":http-reconnect")
-        // Live read mode of the new http access: a connection that ends or
-        // fails is asked for again inside VLC, with the cache still playing
-        // (live.c: vlc_http_live_read). No seeking nor pausing, which a live
-        // channel has none of. `ts-trust-pcr`, `clock-jitter`, `cr-average`
-        // (it scales with the cache) and `skip-frames` stay as they are.
+        // Live read mode of the new http access (`http-continuous`): OFF by default
+        // (TamixLiveRecovery.httpContinuous). Measured with libvlc 3.0.21 on real
+        // channels it stales VLC's time and picture counters for 1-4 s at a time.
         if request.isLive && TamixLiveRecovery.httpContinuous {
             media.addOption(":http-continuous")
         }
