@@ -20,6 +20,9 @@ protocol TamixPipHost: AnyObject {
     func pipClosed()
     /// The window could not open.
     func pipFailed()
+    /// iOS is opening the window by itself (the viewer swiped home while the
+    /// normal render played): the stream has to move to the PiP render now.
+    func pipAutoStarting()
 }
 
 /// A view whose layer shows the pictures the app is handed in the PiP mode.
@@ -59,6 +62,21 @@ final class TamixPipController: NSObject {
     private var lastPlaying = true
     /// Whether the window is on screen.
     private(set) var isActive = false
+    /// iOS said it opens the window (`willStart`) and has not said yet whether
+    /// it did.
+    private(set) var isStarting = false
+    /// The layer waits under VLC's picture, fed black pictures, so that iOS
+    /// may open the window by itself on the way home (the gesture).
+    private(set) var isArmed = false
+    private var placeholder: CVPixelBuffer?
+    private var placeholderSize = (width: 0, height: 0)
+    private var placeholderTimer: Timer?
+    /// How often the waiting layer gets its black picture.
+    private static let placeholderEvery: TimeInterval = 0.5
+
+    /// The window is open or opening: the stream must not be closed when the
+    /// app goes to the background.
+    var keepsStream: Bool { isActive || isStarting }
 
     init(host: TamixPipHost) {
         self.host = host
@@ -90,16 +108,30 @@ final class TamixPipController: NSObject {
     /// iOS finds the layer playing.
     func begin() {
         guard let host = host else { return }
-        if view.superview !== engine.surface {
-            view.frame = engine.surface.bounds
-            engine.surface.addSubview(view)
-        }
-        view.isHidden = false
+        stopPlaceholder()
+        isArmed = false
+        placeInFront()
         displayLayer.flush()
         engine.setPictureSink { [weak self] buffer in self?.enqueue(buffer) }
         makeController(live: host.pipIsLive)
         startWanted = true
         returning = false
+        armOpenTimeout()
+    }
+
+    /// The layer over VLC's picture: what the PiP render shows in the app.
+    private func placeInFront() {
+        if view.superview !== engine.surface {
+            view.frame = engine.surface.bounds
+            engine.surface.addSubview(view)
+        } else {
+            // It may be waiting under VLC's picture (armed).
+            engine.surface.bringSubviewToFront(view)
+        }
+        view.isHidden = false
+    }
+
+    private func armOpenTimeout() {
         openTimeout?.cancel()
         let timeout = DispatchWorkItem { [weak self] in self?.gaveUp() }
         openTimeout = timeout
@@ -108,7 +140,7 @@ final class TamixPipController: NSObject {
 
     private func makeController(live: Bool) {
         if let existing = controller {
-            existing.requiresLinearPlayback = live
+            if existing.requiresLinearPlayback != live { existing.requiresLinearPlayback = live }
             return
         }
         let source = AVPictureInPictureController.ContentSource(
@@ -116,12 +148,102 @@ final class TamixPipController: NSObject {
         let made = AVPictureInPictureController(contentSource: source)
         made.delegate = self
         made.requiresLinearPlayback = live
-        // Leaving the app while the pictures come here opens the window by itself.
+        // Going home while this layer plays inline opens the window by itself:
+        // with the button (PiP render) and with the gesture (armed).
         made.canStartPictureInPictureAutomaticallyFromInline = true
-        observation = made.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] _, _ in
-            DispatchQueue.main.async { self?.tryStart() }
+        observation = made.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] observed, _ in
+            let possible = observed.isPictureInPicturePossible
+            DispatchQueue.main.async {
+                // What only an iPhone can tell: whether iOS accepts the waiting layer.
+                NSLog("%@", "[pip] possible=\(possible) armed=\(self?.isArmed ?? false)")
+                self?.tryStart()
+            }
         }
         controller = made
+    }
+
+    // MARK: - Waiting for the gesture
+
+    /// The normal render plays: the layer waits under VLC's picture (never
+    /// seen: VLC's opaque picture covers it), fed small black pictures, so
+    /// that iOS finds an inline layer playing when the viewer swipes home.
+    /// Nothing of the normal picture changes. Called again every second while
+    /// it plays (the shape of the video may have become known).
+    func arm(live: Bool, ratio: Double) {
+        guard host != nil, !isActive, !isStarting, !startWanted, engine.render == .normal else { return }
+        makeController(live: live)
+        makePlaceholder(ratio: ratio)
+        guard !isArmed else { return }
+        if view.superview !== engine.surface {
+            view.frame = engine.surface.bounds
+            engine.surface.insertSubview(view, at: 0)
+        } else {
+            engine.surface.sendSubviewToBack(view)
+        }
+        view.isHidden = false
+        displayLayer.flush()
+        isArmed = true
+        returning = false
+        feedPlaceholder()
+        let timer = Timer(timeInterval: TamixPipController.placeholderEvery, repeats: true) { [weak self] _ in
+            self?.feedPlaceholder()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        placeholderTimer = timer
+        controller?.invalidatePlaybackState()
+    }
+
+    /// Nothing plays any more (a failure, a pause, a change of channel): no
+    /// window may open by itself.
+    func disarm() {
+        guard isArmed else { return }
+        isArmed = false
+        stopPlaceholder()
+        view.isHidden = true
+        displayLayer.flushAndRemoveImage()
+        controller?.invalidatePlaybackState()
+    }
+
+    private func stopPlaceholder() {
+        placeholderTimer?.invalidate()
+        placeholderTimer = nil
+    }
+
+    private func feedPlaceholder() {
+        guard isArmed, let picture = placeholder else { return }
+        enqueue(picture)
+    }
+
+    /// One black picture with the shape of the video, made once per shape.
+    private func makePlaceholder(ratio: Double) {
+        let size = TamixPipRules.placeholderSize(ratio: ratio)
+        guard placeholder == nil || size != placeholderSize else { return }
+        let attributes: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+        ]
+        var made: CVPixelBuffer?
+        CVPixelBufferCreate(
+            kCFAllocatorDefault, size.width, size.height, kCVPixelFormatType_32BGRA,
+            attributes as CFDictionary, &made)
+        guard let buffer = made else { return }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let base = CVPixelBufferGetBaseAddress(buffer) {
+            memset(base, 0, CVPixelBufferGetBytesPerRow(buffer) * size.height)
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        CVBufferSetAttachment(buffer, kCVImageBufferAlphaChannelIsOpaque, kCFBooleanTrue, .shouldPropagate)
+        placeholder = buffer
+        placeholderSize = size
+    }
+
+    /// iOS opens the window by itself (the gesture): from now on the pictures
+    /// of the PiP render come to this layer, over VLC's view. The window keeps
+    /// the last black picture until the first one arrives.
+    private func takePictures() {
+        isArmed = false
+        stopPlaceholder()
+        placeInFront()
+        engine.setPictureSink { [weak self] buffer in self?.enqueue(buffer) }
     }
 
     /// A picture of the stream is on screen (the host tells): the window may open.
@@ -135,10 +257,12 @@ final class TamixPipController: NSObject {
         controller.startPictureInPicture()
     }
 
+    /// The window never opened (asked with the button, or begun by iOS).
     private func gaveUp() {
         openTimeout = nil
-        guard startWanted, !isActive else { return }
+        guard startWanted || isStarting, !isActive else { return }
         startWanted = false
+        isStarting = false
         host?.pipFailed()
     }
 
@@ -157,6 +281,9 @@ final class TamixPipController: NSObject {
     /// away and VLC draws again. The host changes the render itself.
     func end() {
         startWanted = false
+        isStarting = false
+        isArmed = false
+        stopPlaceholder()
         openTimeout?.cancel()
         openTimeout = nil
         if isActive {
@@ -181,7 +308,8 @@ final class TamixPipController: NSObject {
     /// Once a second: where a film is, for the window's bar, and whether the
     /// buttons of the window show play or pause.
     func sync(positionMs: Int64, playing: Bool) {
-        guard isActive || startWanted else { return }
+        // Armed too: a film's range must hold the layer's time when iOS asks.
+        guard isActive || startWanted || isStarting || isArmed else { return }
         if let timebase = timebase, host?.pipIsLive == false {
             CMTimebaseSetTime(timebase, time: CMTime(value: positionMs, timescale: 1000))
             CMTimebaseSetRate(timebase, rate: playing ? 1 : 0)
@@ -229,8 +357,23 @@ final class TamixPipController: NSObject {
 // MARK: - AVPictureInPictureControllerDelegate
 
 extension TamixPipController: AVPictureInPictureControllerDelegate {
+    /// iOS opens the window: asked by the button, or by itself on the way home.
+    /// May come before or after `didEnterBackground`; the stream is kept
+    /// (`keepsStream`) until iOS says whether it opened, 10 s at most.
+    func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        let switches = TamixPipRules.switchesOnStart(render: engine.render, armed: isArmed)
+        isStarting = true
+        armOpenTimeout()
+        guard switches else { return }
+        // The gesture: one connection, so the normal player closes and the
+        // PiP one opens (the engine's handover) while iOS animates.
+        takePictures()
+        host?.pipAutoStarting()
+    }
+
     func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
         isActive = true
+        isStarting = false
         openTimeout?.cancel()
         openTimeout = nil
     }
@@ -240,10 +383,12 @@ extension TamixPipController: AVPictureInPictureControllerDelegate {
         failedToStartPictureInPictureWithError error: Error
     ) {
         isActive = false
-        guard startWanted || openTimeout != nil else { return }
+        let wanted = startWanted || isStarting || openTimeout != nil
         startWanted = false
+        isStarting = false
         openTimeout?.cancel()
         openTimeout = nil
+        guard wanted else { return }
         host?.pipFailed()
     }
 
@@ -259,6 +404,7 @@ extension TamixPipController: AVPictureInPictureControllerDelegate {
 
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
         isActive = false
+        isStarting = false
         let exit = TamixPipRules.exit(restoreAsked: returning)
         returning = false
         if exit == .closed { host?.pipClosed() }

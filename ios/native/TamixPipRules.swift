@@ -79,15 +79,47 @@ enum TamixPipRules {
         systemSupported && bridgeAvailable
     }
 
-    /// Going to another app: PiP is tried only if the pictures already come
-    /// to the app (the viewer pressed the button before) and something plays.
+    /// Going to another app: PiP is started by the app only if the pictures
+    /// already come to the app (the viewer pressed the button before) and
+    /// something plays. With the normal render iOS opens it by itself, and
+    /// only on the way home: `willResignActive` also comes for the Control
+    /// Center or a call banner, where no window must open.
     static func shouldStartOnLeave(render: TamixRender, playing: Bool, alreadyActive: Bool) -> Bool {
         render == .pip && playing && !alreadyActive
     }
 
-    /// The app goes to the background: the stream is kept only if PiP shows it.
-    static func closesInBackground(pipActive: Bool) -> Bool {
-        !pipActive
+    /// The app goes to the background: the stream is kept only if PiP shows it,
+    /// or iOS has just begun to open the window (`willStart` may come before
+    /// `didEnterBackground` and `didStart` after it). If that opening fails or
+    /// never ends, the connection is closed then (TamixPlayerPip.pipFailed).
+    static func closesInBackground(pipActive: Bool, pipStarting: Bool = false) -> Bool {
+        !pipActive && !pipStarting
+    }
+
+    /// Picture in Picture by the gesture: while the normal render plays, an
+    /// app-fed layer waits under VLC's picture so that iOS may open the window
+    /// by itself when the viewer swipes home (`canStartPictureInPicture
+    /// AutomaticallyFromInline`). Only then is the stream moved to the PiP
+    /// render; the normal picture is never touched before.
+    static func shouldArm(supported: Bool, render: TamixRender, playing: Bool, blocked: Bool) -> Bool {
+        supported && render == .normal && playing && !blocked
+    }
+
+    /// The black pictures the waiting layer is fed: small (they are never
+    /// seen in the app: VLC's picture covers them) but with the shape of the
+    /// video, because the window takes its shape from them.
+    static let placeholderWidth = 160
+
+    static func placeholderSize(ratio: Double) -> (width: Int, height: Int) {
+        let shape = ratio.isFinite && ratio > 0.2 && ratio < 5 ? ratio : unknownRatio
+        let height = Int((Double(placeholderWidth) / shape).rounded())
+        return (even(placeholderWidth), even(height))
+    }
+
+    /// `willStart` of the window: with the normal render (the gesture, not the
+    /// button) the stream has to move to the PiP render now.
+    static func switchesOnStart(render: TamixRender, armed: Bool) -> Bool {
+        render == .normal && armed
     }
 
     /// How a PiP window ends.

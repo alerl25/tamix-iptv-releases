@@ -6,13 +6,15 @@ import UIKit
 /// as the Android one (libs/ui/playback/.../native-player.types.ts):
 ///
 /// play({ url, title, headers, userAgent, startMs, isLive, sessionId, replaces,
-///        logo, channels, schedule })
+///        logo, channels, schedule, signals, signalsTitle })
 /// stop({ sessionId })
 /// updateLiveInfo({ sessionId, now, next })
 /// zapRejected({ sessionId })
 ///
 /// Events, each with its sessionId: started, time, ended, error, closed, zap,
-/// unavailable. They never carry stream addresses nor error messages.
+/// signal ({ id }: another signal picked, answered like a zap), unavailable
+/// (with an extra `reason`: 'empty' or 'cut'). They never carry stream
+/// addresses nor error messages.
 @objc(TamixPlayerPlugin)
 public class TamixPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "TamixPlayerPlugin"

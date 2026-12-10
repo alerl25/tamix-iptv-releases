@@ -201,6 +201,8 @@ final class TamixOptionsPanel: UIView {
     struct Option {
         let label: String
         let chosen: Bool
+        /// A smaller second line (where a signal comes from); none by default.
+        var detail: String? = nil
         let action: () -> Void
     }
 
@@ -271,6 +273,21 @@ final class TamixOptionsPanel: UIView {
         button.titleLabel?.lineBreakMode = .byTruncatingTail
         button.contentHorizontalAlignment = .leading
         button.accessibilityLabel = option.label
+        if let detail = option.detail {
+            // The same first line as every row, and the detail under it.
+            let title = NSMutableAttributedString(
+                string: (option.chosen ? "✓  " : "     ") + option.label,
+                attributes: [
+                    .font: UIFont.systemFont(ofSize: 16, weight: option.chosen ? .semibold : .regular),
+                    .foregroundColor: UIColor.white,
+                ])
+            title.append(NSAttributedString(
+                string: "\n     " + detail,
+                attributes: [.font: UIFont.systemFont(ofSize: 13), .foregroundColor: TamixUi.muted]))
+            button.titleLabel?.numberOfLines = 2
+            button.setAttributedTitle(title, for: .normal)
+            button.accessibilityValue = detail
+        }
         if option.chosen { button.accessibilityTraits.insert(.selected) }
         button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         button.tag = actions.count

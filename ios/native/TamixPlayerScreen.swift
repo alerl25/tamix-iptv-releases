@@ -12,6 +12,10 @@ final class TamixPlayerScreen: UIView {
     let pictureButton = TamixUi.iconButton("aspectratio", TamixPlayerText.resize)
     /// The picture in a window over other apps; only where iOS allows it.
     let pipButton = TamixUi.iconButton("pip.enter", TamixPlayerText.pip)
+    /// The signals of the live channel (two or more). In the top bar, the
+    /// only part that stays on the failure screen; first in the row, which is
+    /// pinned to the right, so the other buttons keep their place.
+    let signalButton = TamixUi.iconButton("antenna.radiowaves.left.and.right", "")
     let overlay = TamixLiveOverlay()
     let film = TamixFilmControls()
     let message = TamixMessageView()
@@ -38,7 +42,8 @@ final class TamixPlayerScreen: UIView {
         let shade = TamixShade(darkAtTop: true)
         // A hidden button leaves no gap: the stack closes up.
         pipButton.isHidden = !TamixPipController.isSupported
-        [pipButton, pictureButton, optionsButton].forEach(actions.addArrangedSubview)
+        signalButton.isHidden = true
+        [signalButton, pipButton, pictureButton, optionsButton].forEach(actions.addArrangedSubview)
         [shade, closeButton, title, actions].forEach(topBar.addSubview)
         [spinner, film, overlay, topBar, message, feedback, options].forEach(addSubview)
 
@@ -114,6 +119,13 @@ final class TamixPlayerScreen: UIView {
         options.close()
         message.clear()
         hideControls()
+    }
+
+    /// Every request says it again (also one that replaces the stream).
+    /// `title` comes translated from the web.
+    func setSignals(available: Bool, title text: String?) {
+        signalButton.isHidden = !available
+        signalButton.accessibilityLabel = text
     }
 
     func setBusy(_ busy: Bool) {

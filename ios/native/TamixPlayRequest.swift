@@ -16,6 +16,11 @@ struct TamixPlayRequest {
     /// The web has other signals of this channel.
     let failover: Bool
     var live: TamixLiveData
+    /// Live only: every signal of the channel, in the web's order, with the
+    /// texts already translated (the picker shows them as they come).
+    let signals: [TamixSignal]
+    /// Already translated title of the signal button and its list.
+    let signalsTitle: String?
 
     /// Nil when there is no address to play.
     init?(call: CAPPluginCall) {
@@ -43,6 +48,26 @@ struct TamixPlayRequest {
         } else {
             live = TamixLiveData()
         }
+        signals = liveStream ? TamixPlayRequest.parseSignals(call.getArray("signals")) : []
+        let heading = call.getString("signalsTitle")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        signalsTitle = heading.isEmpty ? nil : heading
+    }
+
+    /// Entries that are not a signal object are skipped (never an address here).
+    private static func parseSignals(_ list: JSArray?) -> [TamixSignal] {
+        guard let list = list else { return [] }
+        var result: [TamixSignal] = []
+        for entry in list {
+            guard let item = entry as? JSObject, let id = item["id"] as? String,
+                  let label = item["label"] as? String else { continue }
+            result.append(TamixSignal(
+                id: id,
+                label: label,
+                detail: (item["detail"] as? String) ?? "",
+                active: (item["active"] as? Bool) ?? false
+            ))
+        }
+        return TamixSignalRules.usable(result)
     }
 }
 

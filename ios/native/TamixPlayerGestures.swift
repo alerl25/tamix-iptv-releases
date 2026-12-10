@@ -10,6 +10,7 @@ extension TamixPlayerViewController: UIGestureRecognizerDelegate {
         screen.optionsButton.addTarget(self, action: #selector(optionsTapped), for: .touchUpInside)
         screen.pictureButton.addTarget(self, action: #selector(pictureTapped), for: .touchUpInside)
         screen.pipButton.addTarget(self, action: #selector(pipTapped), for: .touchUpInside)
+        screen.signalButton.addTarget(self, action: #selector(signalsTapped), for: .touchUpInside)
         screen.overlay.optionsButton.addTarget(self, action: #selector(optionsTapped), for: .touchUpInside)
         screen.overlay.previousButton.addTarget(self, action: #selector(previousTapped), for: .touchUpInside)
         screen.overlay.nextButton.addTarget(self, action: #selector(nextTapped), for: .touchUpInside)
@@ -208,6 +209,7 @@ final class TamixPlayerLifecycle {
     private var inBackground = false
     private var resumeAfterInterruption = false
     private var closingTask = UIBackgroundTaskIdentifier.invalid
+    private var closingRound = 0
 
     init(_ player: TamixPlayerViewController) {
         self.player = player
@@ -246,13 +248,41 @@ final class TamixPlayerLifecycle {
 
     private func enteredBackground() {
         inBackground = true
-        // The window of Picture in Picture keeps showing the stream.
-        if let player = player, !TamixPipRules.closesInBackground(pipActive: player.pipActive) { return }
-        // iOS freezes the app at once: give VLC the time to close the connection.
-        endClosingTask()
-        closingTask = UIApplication.shared.beginBackgroundTask { [weak self] in self?.endClosingTask() }
+        if let player = player, !TamixPipRules.closesInBackground(
+            pipActive: player.pipActive, pipStarting: player.pipStarting) {
+            // The window of Picture in Picture keeps showing the stream. While
+            // it is still opening (the gesture: the players are changing hands
+            // and nothing sounds) the app is kept awake until iOS answers; if
+            // it says no, pipFailed closes the connection.
+            if !player.pipActive { holdWhileOpening() }
+            return
+        }
+        closeInBackground()
+    }
+
+    /// Nobody watches: the connection closes. iOS freezes the app at once, so
+    /// VLC is given the time to close it.
+    func closeInBackground() {
+        keepAwake(for: 3)
         player?.toBack()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.endClosingTask() }
+    }
+
+    /// Longer than the controller's 10 s limit for a window to open.
+    private func holdWhileOpening() {
+        keepAwake(for: 12)
+    }
+
+    /// One background task at a time; a later one is not cut by the end of
+    /// an earlier one's wait.
+    private func keepAwake(for seconds: TimeInterval) {
+        endClosingTask()
+        closingRound += 1
+        let round = closingRound
+        closingTask = UIApplication.shared.beginBackgroundTask { [weak self] in self?.endClosingTask() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self = self, self.closingRound == round else { return }
+            self.endClosingTask()
+        }
     }
 
     private func endClosingTask() {

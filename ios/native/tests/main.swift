@@ -1,9 +1,10 @@
 // Checks of the live antifreeze (TamixLiveRecovery) and of the decisions of
-// Picture in Picture (TamixPipRules), which are Foundation only.
+// Picture in Picture (TamixPipRules) and of the signal picker
+// (TamixSignalRules), which are Foundation only.
 // They live in a subfolder because prepare.rb adds every *.swift of this
 // folder to the app. On a Mac (or any Swift toolchain), from this folder:
 //
-//   swiftc -swift-version 5 -o /tmp/tamix-recovery TamixSignalClock.swift TamixPipRules.swift tests/main.swift && /tmp/tamix-recovery
+//   swiftc -swift-version 5 -o /tmp/tamix-recovery TamixSignalClock.swift TamixPipRules.swift TamixSignalChoice.swift tests/main.swift && /tmp/tamix-recovery
 //
 // Exit code 0 when everything holds. Same scenarios as Android's
 // TamixSignalWatchdogTest and the web's live-signal-watchdog spec.
@@ -574,6 +575,69 @@ func testHowAPipWindowEnds() {
     expect(TamixPipRules.exit(restoreAsked: false) == .closed, "closed: the player closes")
 }
 
+func testThePipWindowOpensByTheGestureOnlyWhileTheNormalPicturePlays() {
+    expect(TamixPipRules.shouldArm(supported: true, render: .normal, playing: true, blocked: false), "armed")
+    expect(!TamixPipRules.shouldArm(supported: false, render: .normal, playing: true, blocked: false), "no PiP here")
+    expect(!TamixPipRules.shouldArm(supported: true, render: .pip, playing: true, blocked: false), "already PiP")
+    expect(!TamixPipRules.shouldArm(supported: true, render: .normal, playing: false, blocked: false), "nothing plays")
+    expect(!TamixPipRules.shouldArm(supported: true, render: .normal, playing: true, blocked: true), "a change is on its way")
+    expect(TamixPipRules.switchesOnStart(render: .normal, armed: true), "the gesture moves the stream")
+    expect(!TamixPipRules.switchesOnStart(render: .pip, armed: false), "the button already moved it")
+    expect(!TamixPipRules.switchesOnStart(render: .normal, armed: false), "not armed: nothing to move")
+}
+
+func testAWindowStillOpeningKeepsTheStreamInTheBackground() {
+    expect(!TamixPipRules.closesInBackground(pipActive: false, pipStarting: true), "opening: kept")
+    expect(!TamixPipRules.closesInBackground(pipActive: true, pipStarting: false), "open: kept")
+    expect(TamixPipRules.closesInBackground(pipActive: false, pipStarting: false), "neither: closed")
+}
+
+func testTheWaitingPicturesHaveTheShapeOfTheVideo() {
+    var size = TamixPipRules.placeholderSize(ratio: 16.0 / 9.0)
+    expect(size.width == 160 && size.height == 90, "16:9 \(size)")
+    size = TamixPipRules.placeholderSize(ratio: 4.0 / 3.0)
+    expect(size.width == 160 && size.height == 120, "4:3 \(size)")
+    size = TamixPipRules.placeholderSize(ratio: 0)
+    expect(size.width == 160 && size.height == 90, "unknown: 16:9 \(size)")
+    size = TamixPipRules.placeholderSize(ratio: .nan)
+    expect(size.width == 160 && size.height == 90, "nonsense: 16:9 \(size)")
+    size = TamixPipRules.placeholderSize(ratio: 2.39)
+    expect(size.height % 2 == 0 && size.height >= TamixPipRules.minSide, "even, floored \(size)")
+}
+
+// MARK: - Signals
+
+func channelSignal(_ id: String, _ label: String = "Señal", detail: String = "", active: Bool = false) -> TamixSignal {
+    TamixSignal(id: id, label: label, detail: detail, active: active)
+}
+
+func testTheSignalButtonNeedsTwoLiveSignals() {
+    let two = [channelSignal("a", active: true), channelSignal("b")]
+    expect(TamixSignalRules.offers(live: true, two), "two signals")
+    expect(!TamixSignalRules.offers(live: false, two), "films have none")
+    expect(!TamixSignalRules.offers(live: true, [channelSignal("a", active: true)]), "one is no choice")
+    expect(!TamixSignalRules.offers(live: true, []), "none")
+    expect(!TamixSignalRules.offers(live: true, [channelSignal("a"), channelSignal(" ", "x"), channelSignal("c", " ")]),
+           "entries without id or label do not count")
+}
+
+func testPickingASignalAsksOnlyForAnotherOne() {
+    let list = [channelSignal("a", active: true), channelSignal("b"), channelSignal("c")]
+    expect(TamixSignalRules.pick("b", in: list) == "b", "another one")
+    expect(TamixSignalRules.pick("a", in: list) == nil, "the active one: nothing to ask")
+    expect(TamixSignalRules.pick("z", in: list) == nil, "not in the list")
+}
+
+func testTheSecondLineOfASignal() {
+    expect(TamixSignalRules.detail(channelSignal("a", detail: "ES | Deportes")) == "ES | Deportes", "shown")
+    expect(TamixSignalRules.detail(channelSignal("a", detail: "  ")) == nil, "nothing to say")
+}
+
+func testWhyASignalWasGivenUp() {
+    expect(TamixSignalRules.failureReason(everPlayed: false) == "empty", "never showed a picture")
+    expect(TamixSignalRules.failureReason(everPlayed: true) == "cut", "played, then dropped")
+}
+
 testPipSizeKeepsTheShapeAndNeverGrows()
 testPipSizeIsEvenAndHasAFloor()
 testPipSizeWhenTheSourceIsUnknown()
@@ -584,6 +648,13 @@ testWhatThePipWindowAsksOfAFilm()
 testSkippingInTheWindowStaysInsideTheFilm()
 testWhenPipIsOfferedAndStartedAndKept()
 testHowAPipWindowEnds()
+testThePipWindowOpensByTheGestureOnlyWhileTheNormalPicturePlays()
+testAWindowStillOpeningKeepsTheStreamInTheBackground()
+testTheWaitingPicturesHaveTheShapeOfTheVideo()
+testTheSignalButtonNeedsTwoLiveSignals()
+testPickingASignalAsksOnlyForAnotherOne()
+testTheSecondLineOfASignal()
+testWhyASignalWasGivenUp()
 
 print("\(checks) checks, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

@@ -91,6 +91,9 @@ final class TamixStream: TamixVlcEngineOwner {
     /// Open, or about to open again by itself.
     var active: Bool { opened || retry != nil }
     var playedMs: Double { playedSeconds * 1000 }
+    /// This stream showed a picture at some point (a later failure is a cut,
+    /// not a signal that never worked).
+    var hasPlayed: Bool { everPlayed }
     /// -1 while unknown, and always for live.
     var durationMs: Int64 { live || knownDurationMs <= 0 ? -1 : knownDurationMs }
 
@@ -349,8 +352,13 @@ final class TamixStream: TamixVlcEngineOwner {
 
     func engineFailed(httpStatus: Int, connectionFailed: Bool) {
         var failure = TamixStreamFailure.classify(httpStatus: httpStatus, connectionFailed: connectionFailed)
-        // It was playing: whatever VLC tripped over, the stream broke.
-        if failure == .unknown && everPlayed { failure = .network }
+        // It was playing: whatever VLC tripped over, the stream broke. A live
+        // signal the web can replace that fails before its first picture is
+        // the signal's fault too: the web is asked for the next one
+        // (`unavailable`) instead of the player closing with an error; once the
+        // web has been asked, the error goes on to it as before (other engines).
+        let askable = live && request?.failover == true && !failureReported
+        if failure == .unknown && (everPlayed || askable) { failure = .network }
         let code = httpStatus > 0 ? "VLC_HTTP_STATUS" : (connectionFailed ? "VLC_CONNECTION" : "VLC_ERROR")
         // The provider said no (404, 5xx): the same address will say it again.
         let refused = httpStatus > 0 && (failure == .channel || failure == .server)

@@ -15,6 +15,26 @@ extension TamixPlayerViewController {
 
     /// The window is on screen: the app may go to the background.
     var pipActive: Bool { pip?.isActive ?? false }
+    /// iOS is opening the window and has not said yet whether it did.
+    var pipStarting: Bool { pip?.isStarting ?? false }
+
+    /// Whether a swipe home may open the window by itself now (the normal
+    /// render playing, nothing on its way to replace it). Checked every second
+    /// and whenever the stream stops or a change is asked.
+    func pipRefreshArm() {
+        guard stream.render == .normal else { return }
+        let wanted = TamixPipRules.shouldArm(
+            supported: TamixPipController.isSupported,
+            render: stream.render,
+            playing: stream.isPlaying,
+            blocked: closed || zapSent || webStopped || screen.message.showingFailure)
+        guard wanted, let controller = pipController else {
+            pip?.disarm()
+            return
+        }
+        controller.arm(live: request.isLive, ratio: TamixVlcEngine.shared.lastVideoRatio)
+        controller.sync(positionMs: stream.positionMs, playing: stream.isPlaying)
+    }
 
     @objc func pipTapped() {
         guard !closed, let controller = pipController else { return }
@@ -42,7 +62,10 @@ extension TamixPlayerViewController {
 
     /// Every second (the player's ticker).
     func pipTick() {
-        guard stream.render == .pip else { return }
+        guard stream.render == .pip else {
+            pipRefreshArm()
+            return
+        }
         pip?.sync(positionMs: stream.positionMs, playing: stream.isPlaying)
     }
 
@@ -103,7 +126,25 @@ extension TamixPlayerViewController: TamixPipHost {
 
     func pipFailed() {
         pip?.end()
+        if UIApplication.shared.applicationState == .background {
+            // As if there had never been a window: nobody watches, so the
+            // connection closes now (first: with it closed, the render change
+            // below only waits for the next opening, it opens nothing).
+            closeForBackground()
+            stream.setRender(.normal)
+            return
+        }
         stream.setRender(.normal)
         screen.message.showBrief(TamixPlayerText.pipFailed)
+    }
+
+    /// The gesture: iOS opens the window by itself and the controller already
+    /// hands the layer to the PiP render. The stream moves to it (the normal
+    /// player closes first: one connection).
+    func pipAutoStarting() {
+        guard !closed else { return }
+        screen.hideControls()
+        screen.options.close()
+        stream.setRender(.pip)
     }
 }
