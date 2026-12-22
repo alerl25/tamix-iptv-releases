@@ -22,6 +22,18 @@ struct TamixPlayRequest {
     /// Already translated title of the signal button and its list.
     let signalsTitle: String?
 
+    /// The headers VLC sends with the stream (it lets only these two be set),
+    /// for whoever looks at the address before it: a provider that filters by
+    /// User-Agent must see the same one.
+    var vlcHeaders: [String: String] {
+        var result = ["User-Agent": "VLC/3.0.21 LibVLC/3.0.21"]
+        if let agent = userAgent, !agent.isEmpty { result["User-Agent"] = agent }
+        if let referer = headers.first(where: { $0.key.lowercased() == "referer" })?.value {
+            result["Referer"] = referer
+        }
+        return result
+    }
+
     /// Nil when there is no address to play.
     init?(call: CAPPluginCall) {
         guard let address = call.getString("url"), let parsed = URL(string: address) else { return nil }

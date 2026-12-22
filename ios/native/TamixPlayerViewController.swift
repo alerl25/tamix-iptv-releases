@@ -191,10 +191,8 @@ final class TamixPlayerViewController: UIViewController {
             closing["antifreeze"] = [
                 "stalls": stats.stalls,
                 "stalledMs": stats.stalledMs,
-                "pushes": stats.pushes,
                 "reloads": stats.reloads,
                 "switches": stats.switches,
-                "bufferLevel": stats.bufferLevel,
                 "lostPictures": stats.lostPictures,
                 "corruptedPackets": stats.corruptedPackets,
                 "discontinuities": stats.discontinuities,
@@ -482,11 +480,14 @@ extension TamixPlayerViewController: TamixStreamHost {
 
     private func reportUnavailable(_ failure: TamixStreamFailure, httpStatus: Int) {
         signalFailed = true
-        var data: [String: Any] = ["kind": failure == .channel ? "channel" : "network"]
+        let offAir = failure == .offAir
+        var data: [String: Any] = ["kind": failure == .channel || offAir ? "channel" : "network"]
         if httpStatus > 0 { data["httpStatus"] = httpStatus }
-        // Extra to the contract (the web may ignore it): the signal never
-        // showed a picture ('empty') or did and dropped ('cut').
-        data["reason"] = TamixSignalRules.failureReason(everPlayed: stream.hasPlayed)
+        // Extra to the contract (the web may ignore them): the signal never
+        // showed a picture ('empty', also the provider's filler) or did and
+        // dropped ('cut'); the channel is not broadcasting, whatever its format.
+        data["reason"] = TamixSignalRules.failureReason(everPlayed: stream.hasPlayed && !offAir)
+        if offAir { data["offAir"] = true }
         emit("unavailable", data)
     }
 }

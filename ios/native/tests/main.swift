@@ -1,13 +1,15 @@
-// Checks of the live antifreeze (TamixLiveRecovery) and of the decisions of
-// Picture in Picture (TamixPipRules) and of the signal picker
+// Checks of the live antifreeze (TamixLiveRecovery), of what is known of a
+// signal before opening it (TamixHlsList, TamixSignalMemory), of the
+// decisions of Picture in Picture (TamixPipRules) and of the signal picker
 // (TamixSignalRules), which are Foundation only.
 // They live in a subfolder because prepare.rb adds every *.swift of this
 // folder to the app. On a Mac (or any Swift toolchain), from this folder:
 //
-//   swiftc -swift-version 5 -o /tmp/tamix-recovery TamixSignalClock.swift TamixPipRules.swift TamixSignalChoice.swift tests/main.swift && /tmp/tamix-recovery
+//   swiftc -swift-version 5 -o /tmp/tamix-recovery TamixSignalClock.swift TamixSignalCheck.swift TamixPipRules.swift TamixSignalChoice.swift tests/main.swift && /tmp/tamix-recovery
 //
-// Exit code 0 when everything holds. Same scenarios as Android's
-// TamixSignalWatchdogTest and the web's live-signal-watchdog spec.
+// Exit code 0 when everything holds. The numbered scenarios are those of the
+// bench that copies the real providers (22-dic-2026): 1xx one connection
+// (.ts), 2xx lists (.m3u8), 3xx fillers, 4xx dead signals.
 import Foundation
 
 var checks = 0
@@ -24,8 +26,8 @@ func expect(_ ok: Bool, _ what: String, line: Int = #line) {
 func near(_ a: TimeInterval, _ b: TimeInterval) -> Bool { abs(a - b) < 0.001 }
 
 /// A recovery whose connection opened at second 0.
-func opened(at start: TimeInterval = 0) -> TamixLiveRecovery {
-    var recovery = TamixLiveRecovery()
+func opened(_ format: TamixLiveFormat = .hls, at start: TimeInterval = 0) -> TamixLiveRecovery {
+    var recovery = TamixLiveRecovery(format: format)
     recovery.opened(start)
     return recovery
 }
@@ -43,94 +45,277 @@ func feed(
 }
 
 /// The picture moves every second from second `from` to `to`, both included.
-func play(_ recovery: inout TamixLiveRecovery, from: Int, to: Int, frames: Bool = false) {
+/// `data`: the last second in which bytes came.
+func play(_ recovery: inout TamixLiveRecovery, from: Int, to: Int, data: Int = .max) {
     for second in from...to {
-        feed(&recovery, TimeInterval(second), pos: Int64(second) * 1000,
-             frames: frames ? Int64(second) * 25 : nil)
+        feed(&recovery, TimeInterval(second), pos: Int64(second) * 1000, frames: Int64(second) * 25,
+             bytes: Int64(min(second, data)) * 100_000)
     }
 }
 
-// MARK: - Levels
+/// Everything VLC says stands still from second `from` to `to`: the first
+/// second at which it is given up, or nil.
+func still(_ recovery: inout TamixLiveRecovery, from: Int, to: Int, data: Int = .max) -> Int? {
+    for second in from...to
+    where feed(&recovery, TimeInterval(second), pos: Int64(from - 1) * 1000, frames: Int64(from - 1) * 25,
+               bytes: Int64(min(second, data)) * 100_000) == .dropped {
+        return second
+    }
+    return nil
+}
+
+// MARK: - A channel that is well
 
 func testHealthyChannelIsLeftAlone() {
-    var r = opened()
-    for second in 1...40 {
-        let verdict = feed(&r, TimeInterval(second), pos: Int64(second) * 1000, frames: Int64(second) * 25)
-        expect(verdict == .wait, "a moving channel is never touched (second \(second))")
+    for format in [TamixLiveFormat.hls, .ts] {
+        var r = opened(format)
+        for second in 1...40 {
+            let verdict = feed(&r, TimeInterval(second), pos: Int64(second) * 1000, frames: Int64(second) * 25)
+            expect(verdict == .wait, "a moving channel is never touched (second \(second))")
+            expect(r.isMoving(TimeInterval(second)), "and it is known to move")
+        }
+        expect(r.stats == TamixAntifreezeStats(), "a moving channel counts nothing")
     }
-    expect(r.stats == TamixAntifreezeStats(), "a moving channel counts nothing")
 }
 
-func testLevelsOneTwoThree() {
-    var r = opened()
-    play(&r, from: 1, to: 3)
-    // Still from second 3 (last move).
-    expect(feed(&r, 4, pos: 3000) == .wait, "N1: 1 s of stop does nothing")
-    expect(feed(&r, 5, pos: 3000) == .push, "N2: the nudge at 2 s")
-    expect(feed(&r, 6, pos: 3000) == .wait, "N2 only once per stop (3 s)")
-    expect(feed(&r, 7, pos: 3000) == .wait, "still waiting at 4 s")
-    expect(feed(&r, 8, pos: 3000) == .dropped, "N3: reload at 5 s")
-    expect(r.stats.pushes == 1, "one push")
-    expect(r.stats.stalls == 1, "one stall")
-    expect(r.reloads == 0, "the verdict alone spends nothing")
-    expect(r.dropped(8) == .reload(after: 0.5), "first reload after 0.5 s")
-    expect(r.reloads == 1, "one reload spent")
-    // The signal is back after the reload; the stop lasted from second 3 to 10.5.
-    r.opened(8.5)
-    feed(&r, 9.5, pos: -1)
-    feed(&r, 10.5, pos: 100)
-    expect(r.stats.stalls == 1, "reloading a stop is the same stall")
-    expect(near(r.stats.stalledSeconds, 7.5), "stalled time counted: \(r.stats.stalledSeconds)")
+/// 101: 20 s at once and then 10 s every 10 s, silent for up to 10.8 s in
+/// between, with the picture always moving.
+func test101TheProvidersSilenceIsNotAStop() {
+    var r = opened(.ts)
+    for second in 1...300 {
+        let t = TimeInterval(second)
+        let verdict = feed(&r, t, pos: Int64(second) * 1000, frames: Int64(second) * 25,
+                           bytes: Int64(second / 11) * 4_000_000)
+        expect(verdict == .wait, "silence, second \(second)")
+    }
+    expect(r.stats.stalls == 0 && r.stats.reloads == 0, "nothing counted: \(r.stats)")
 }
 
-func testASecondStopOnTheSameConnectionIsNudgedAgain() {
-    var r = opened()
-    play(&r, from: 1, to: 3)
-    feed(&r, 4, pos: 3000)
-    expect(feed(&r, 5, pos: 3000) == .push, "first stop nudged")
-    feed(&r, 6, pos: 4000)
-    feed(&r, 7, pos: 5000)
-    feed(&r, 8, pos: 5000)
-    expect(feed(&r, 9, pos: 5000) == .push, "second stop nudged too")
-    expect(r.stats.stalls == 2 && r.stats.pushes == 2, "two stalls, two pushes")
+/// The same with a burst that only just reaches: VLC's reading thread blocks
+/// and its counters stand still while the picture goes on.
+func test101TheCountersGoBlindBeforeThePictureStops() {
+    var r = opened(.ts)
+    for cycle in 0..<6 {
+        let base = 1 + cycle * 11
+        play(&r, from: base, to: base + 5, data: base)
+        for second in (base + 6)...(base + 10) {
+            let verdict = feed(&r, TimeInterval(second), pos: Int64(base + 5) * 1000, frames: Int64(base + 5) * 25,
+                               bytes: Int64(base) * 100_000)
+            expect(verdict == .wait, "blind, not stopped (second \(second))")
+            expect(r.isMoving(TimeInterval(second)), "no spinner over a moving picture (second \(second))")
+        }
+    }
+    expect(r.stats.stalls == 0, "no stop counted: \(r.stats)")
 }
 
-func testServerClosingOrErrorIsAStopNotAnEnd() {
+func testATimestampJumpWithPicturesIsNotAStop() {
     var r = opened()
-    expect(r.dropped(3) == .reload(after: 0.5), "ended/error before any picture: reload")
-    expect(r.stats.stalls == 0, "nothing played yet: not a stall")
-    var played = opened()
-    play(&played, from: 1, to: 5)
-    expect(played.dropped(5.2) == .reload(after: 0.5), "ended after playing: reload")
-    expect(played.stats.stalls == 1, "after playing it is a stall")
-    played.finish(7)
-    expect(near(played.stats.stalledSeconds, 1.8), "finish closes the stall: \(played.stats.stalledSeconds)")
+    play(&r, from: 1, to: 10)
+    for second in 11...40 {
+        // The time VLC reports stands still, the pictures keep coming.
+        let verdict = feed(&r, TimeInterval(second), pos: 10_000, frames: Int64(second) * 25)
+        expect(verdict == .wait, "pictures on screen, second \(second)")
+    }
+    expect(r.stats.stalls == 0, "no stop counted")
+}
+
+func testAnAudioOnlyChannelIsJudgedByItsTime() {
+    var r = opened()
+    for second in 1...30 {
+        let verdict = feed(&r, TimeInterval(second), pos: Int64(second) * 1000, frames: 0)
+        expect(verdict == .wait, "radio moving, second \(second)")
+    }
+}
+
+/// A copy this phone cannot decode, or scrambled: VLC plays its sound over
+/// black for ever, with its time moving.
+func testSoundOverBlackIsNotAChannel() {
+    func look(_ r: inout TamixLiveRecovery, _ second: Int, decoded: Int64?, video: Bool) -> TamixLiveVerdict {
+        r.look(TamixLiveSample(now: TimeInterval(second), positionMs: Int64(second) * 1000, frames: 0,
+                               bytes: Int64(second) * 100_000, decoded: decoded, hasVideo: video))
+    }
+    var r = opened(.ts)
+    for second in 1...8 { expect(look(&r, second, decoded: 0, video: true) == .wait, "second \(second)") }
+    expect(look(&r, 9, decoded: 0, video: true) == .dropped, "8 s of sound alone")
+    expect(r.pictureless, "it never played")
+    expect(r.dropped(9) == .offAir, "another copy, never the same one nor its other format")
+
+    r = opened()
+    for second in 1...30 { expect(look(&r, second, decoded: 0, video: false) == .wait, "a radio, second \(second)") }
+    r = opened()
+    for second in 1...30 { expect(look(&r, second, decoded: nil, video: true) == .wait, "VLC does not say") }
+    r = opened()
+    for second in 1...30 {
+        expect(look(&r, second, decoded: second < 6 ? 0 : 25, video: true) == .wait, "a late key frame, second \(second)")
+    }
+    expect(!r.pictureless, "it plays")
+
+    // The sound stops as well: the ordinary stop, not this one.
+    r = opened()
+    _ = look(&r, 1, decoded: 0, video: true)
+    for second in 2...6 {
+        _ = r.look(TamixLiveSample(now: TimeInterval(second), positionMs: 1000, frames: 0, bytes: 100_000,
+                                   decoded: 0, hasVideo: true))
+    }
+    expect(!r.pictureless, "still, not black")
+}
+
+// MARK: - A picture that stops
+
+/// 104: the connection goes silent for good. The cushion is played to its end
+/// and only then is the signal opened again.
+func test104ADeadConnectionIsReloadedWhenItsCushionIsSpent() {
+    var r = opened(.ts)
+    // The last bytes came at second 40 and VLC's counters stand still from
+    // second 54: the picture lasts about 6 s more.
+    play(&r, from: 1, to: 54, data: 40)
+    for second in 55...58 {
+        let verdict = feed(&r, TimeInterval(second), pos: 54_000, frames: 1350, bytes: 4_000_000)
+        expect(verdict == .wait, "the cache still shows pictures (second \(second))")
+    }
+    expect(feed(&r, 59, pos: 54_000, frames: 1350, bytes: 4_000_000) == .dropped, "its last second, silent for 19 s")
+    expect(r.dropped(59) == .reload(after: 0), "the same signal, at once")
+    expect(r.reopensAtOnce, "without looking at it first")
+    expect(near(r.stats.stalledSeconds, 0) && r.stats.stalls == 1, "one stop, still open: \(r.stats)")
+}
+
+func testAShortSilenceWithNoCushionWaitsForTheProvider() {
+    var r = opened(.ts)
+    // A poor burst: the picture stops 7 s into the silence.
+    play(&r, from: 1, to: 11, data: 10)
+    expect(still(&r, from: 12, to: 21, data: 10) == nil, "11 s of silence is what providers do")
+    expect(still(&r, from: 12, to: 40, data: 10) == 22, "12 s is not")
+}
+
+/// 206: the list freezes for 20 s. VLC comes back by itself.
+func test206ABriefStopOfAListIsLeftToVlc() {
+    var r = opened()
+    play(&r, from: 1, to: 50)
+    expect(still(&r, from: 51, to: 55) == nil, "5 s: VLC is getting the next piece")
+    play(&r, from: 56, to: 60)
+    expect(r.stats.reloads == 0 && r.stats.stalls == 1, "one stop, no reload: \(r.stats)")
+    expect(near(r.stats.stalledSeconds, 6), "its time: \(r.stats.stalledSeconds)")
+}
+
+func testAListThatStaysStoppedIsReloaded() {
+    var r = opened()
+    play(&r, from: 1, to: 50)
+    expect(still(&r, from: 51, to: 80) == 56, "6 s after the last picture")
+    expect(!r.isMoving(56), "and it is known to be stopped")
+}
+
+func testAFrozenPictureWithSoundIsAStop() {
+    for format in [TamixLiveFormat.hls, .ts] {
+        var r = opened(format)
+        play(&r, from: 1, to: 10)
+        var last = 0
+        for second in 11...30 where last == 0 {
+            // The time goes on (the sound) and so do the bytes.
+            if feed(&r, TimeInterval(second), pos: Int64(second) * 1000, frames: 250,
+                    bytes: Int64(second) * 100_000) == .dropped { last = second }
+        }
+        expect(last == 15, "5 s of frozen picture (\(format)): \(last)")
+    }
+}
+
+func testNothingWaitsForever() {
+    var r = opened(.ts)
+    play(&r, from: 1, to: 10)
+    // Bytes trickle in and no picture comes of them.
+    expect(still(&r, from: 11, to: 60) == 41, "6 s blind and 25 s stopped")
+}
+
+func testALongGapMeansTheScreenWasAway() {
+    var r = opened()
+    play(&r, from: 1, to: 10)
+    expect(feed(&r, 100, pos: 10_000, frames: 250) == .wait, "after a long gap nothing is concluded")
+    expect(feed(&r, 105, pos: 10_000, frames: 250) == .wait, "the count starts from the gap")
+    expect(feed(&r, 106, pos: 10_000, frames: 250) == .dropped, "6 s after it")
+}
+
+// MARK: - The end of a connection
+
+/// 103 and 205: the provider closes, or a piece fails. VLC says it after its
+/// last picture.
+func test103AClosedConnectionIsOpenedAgainAtOnce() {
+    for format in [TamixLiveFormat.hls, .ts] {
+        var r = opened(format)
+        play(&r, from: 1, to: 61, data: 44)
+        expect(r.dropped(61.2, .closed) == .reload(after: 0), "no wait: the picture has stopped (\(format))")
+        r.opened(61.2)
+        feed(&r, 62.2, pos: 100, frames: 10)
+        feed(&r, 63.2, pos: 1100, frames: 35)
+        expect(r.stats.stalls == 1 && near(r.stats.stalledSeconds, 1), "one stop of 1 s: \(r.stats)")
+    }
 }
 
 func testThreeReloadsThenTheSignalIsGivenUp() {
     var r = opened()
     play(&r, from: 1, to: 3)
-    expect(r.dropped(4) == .reload(after: 0.5), "attempt 1: 0.5 s")
+    expect(r.dropped(4) == .reload(after: 0), "attempt 1: at once")
+    expect(r.reopensAtOnce, "the first one trusts the address")
     expect(r.dropped(5) == .reload(after: 1), "attempt 2: 1 s")
-    expect(r.dropped(6) == .reload(after: 2), "attempt 3: 2 s")
-    expect(r.dropped(7) == .switchSignal, "level 4 after 3 reloads")
-    expect(r.dropped(8) == .switchSignal, "and it stays there until the budget returns")
+    expect(!r.reopensAtOnce, "the next ones look at it")
+    expect(r.dropped(6) == .reload(after: 3), "attempt 3: 3 s")
+    expect(r.dropped(7) == .giveUp, "given up after 3 reloads")
+    expect(r.dropped(8) == .giveUp, "and it stays there until the budget returns")
     expect(r.stats.reloads == 3 && r.stats.switches == 2, "counted: \(r.stats)")
     r.refill()
-    expect(r.dropped(9) == .reload(after: 0.5), "the viewer asking again refills it")
+    expect(r.dropped(9) == .reload(after: 0), "the viewer asking again refills it")
 }
 
-func testAnExplicitRefusalGoesStraightToLevelFour() {
+/// 105: the provider is out for 15 s and answers 503 meanwhile.
+func test105AProviderThatRestartsIsWaitedFor() {
+    var r = opened(.ts)
+    play(&r, from: 1, to: 70, data: 50)
+    expect(r.dropped(70, .refused(503)) == .reload(after: 0), "it was playing: a 503 may pass")
+    expect(r.dropped(71, .refused(503)) == .reload(after: 1), "again")
+    expect(r.dropped(74, .refused(404)) == .giveUp, "a 404 does not")
+}
+
+/// 402: refused before any picture.
+func test402ARefusalIsNotReloaded() {
+    for status in [404, 407, 500, 503] {
+        var r = opened()
+        expect(r.dropped(0.2, .refused(status)) == .giveUp, "HTTP \(status)")
+        expect(r.reloads == 0 && r.stats.reloads == 0, "no reload spent")
+        expect(r.stats.switches == 1, "counted as given up")
+    }
+}
+
+/// 302: 15 s of black sent at once, and closed.
+func test302AFillerIsNotReloaded() {
+    var r = opened(.ts)
+    play(&r, from: 1, to: 16, data: 2)
+    expect(r.dropped(16.2, .closed) == .offAir, "the filler is the provider saying no")
+    expect(r.stats.reloads == 0, "no reload spent")
+    // A real channel cut 45 s in, after sending all along.
+    var real = opened(.ts)
+    play(&real, from: 1, to: 58, data: 41)
+    expect(real.dropped(58.2, .closed) == .reload(after: 0), "a channel is not a filler")
+}
+
+/// 403: it connects and never sends anything.
+func test403ASilentSignalIsGivenUpWithoutReloads() {
+    var r = opened(.ts)
+    for second in 1...9 {
+        expect(feed(&r, TimeInterval(second), pos: -1, frames: 0, bytes: 0) == .wait, "second \(second)")
+    }
+    expect(feed(&r, 10, pos: -1, frames: 0, bytes: 0) == .dropped, "10 s without a byte")
+    expect(r.dropped(10) == .giveUp, "the same one again would be 10 s more")
+    expect(r.stats.reloads == 0 && r.stats.stalls == 0, "it never played: \(r.stats)")
+}
+
+func testBytesBuyASlowStartUntilTwentySeconds() {
     var r = opened()
-    play(&r, from: 1, to: 3)
-    expect(r.refused(4) == .switchSignal, "a 404 is not reloaded")
-    expect(r.reloads == 0 && r.stats.reloads == 0, "no reload spent")
-    expect(r.stats.switches == 1, "counted as level 4")
-    var fresh = opened()
-    expect(fresh.refused(1) == .switchSignal, "also before the first picture")
+    for second in 1...19 {
+        let verdict = feed(&r, TimeInterval(second), pos: -1, frames: 0, bytes: Int64(second) * 100_000)
+        expect(verdict == .wait, "bytes arriving, second \(second)")
+    }
+    expect(feed(&r, 20, pos: -1, frames: 0, bytes: 2_000_000) == .dropped, "20 s without a picture")
 }
 
-func testOnlyTheWebAnswersLevelFourWhenThereIsAnotherSignal() {
+func testOnlyTheWebAnswersWhenThereIsAnotherSignal() {
     expect(TamixLiveRecovery.escalation(failover: true, alreadyAsked: false) == .askWeb, "another signal: ask the web")
     expect(TamixLiveRecovery.escalation(failover: true, alreadyAsked: true) == .retryAlone, "asked already: retry alone")
     expect(TamixLiveRecovery.escalation(failover: false, alreadyAsked: false) == .retryAlone, "a single signal: retry alone")
@@ -152,286 +337,21 @@ func testBudgetReturnsAfter30SecondsOfPlaying() {
     play(&r, from: 101, to: 130)
     expect(r.reloads == 2, "29 s of playing is not enough")
     expect(!r.consumeRefill(), "no refill yet")
-    feed(&r, 131, pos: 131_000)
+    play(&r, from: 131, to: 131)
     expect(r.reloads == 0, "30 s of playing: the budget is back")
     expect(r.consumeRefill(), "the caller is told once")
     expect(!r.consumeRefill(), "and only once")
-    expect(r.dropped(132) == .reload(after: 0.5), "the next cut starts from 0.5 s again")
+    expect(r.dropped(132) == .reload(after: 0), "the next cut starts from the first wait again")
 }
 
 func testAStopInsideRestartsTheThirtySeconds() {
     var r = spendTwoReloads()
     play(&r, from: 101, to: 120)
-    for second in 121...123 { feed(&r, TimeInterval(second), pos: 120_000) }
-    play(&r, from: 124, to: 150)
-    expect(r.reloads == 2, "a stop in the middle: not refilled at second 150")
-    play(&r, from: 151, to: 153)
-    expect(r.reloads == 2, "29 s since it moved again")
+    _ = still(&r, from: 121, to: 123)
+    play(&r, from: 124, to: 153)
+    expect(r.reloads == 2, "a stop in the middle: 29 s since it moved again")
     play(&r, from: 154, to: 154)
     expect(r.reloads == 0, "30 s since it moved again")
-}
-
-// MARK: - Detection
-
-func testBeforeTheFirstPicture() {
-    var r = opened()
-    for second in 1...6 {
-        expect(feed(&r, TimeInterval(second), pos: -1) == .wait, "no picture yet, second \(second)")
-    }
-    expect(feed(&r, 7, pos: -1) == .dropped, "7 s without a picture: reload")
-    expect(r.dropped(7) == .reload(after: 0.5), "the one reload before the first picture")
-    // Opens again at 7.5 s; a second silent start gets 2 s.
-    r.opened(7.5)
-    expect(feed(&r, 8.5, pos: -1) == .wait, "1 s into the second try")
-    expect(feed(&r, 9.5, pos: -1) == .dropped, "2 s of silence: given up (10 s in all)")
-    expect(r.dropped(9.5) == .switchSignal, "no second reload before the first picture")
-    expect(r.stats.switches == 1 && r.stats.reloads == 1, "counted: \(r.stats)")
-}
-
-func testASecondTryThatDelivers() {
-    var r = opened()
-    _ = r.dropped(7)
-    r.opened(7.5)
-    expect(feed(&r, 8.5, pos: -1, frames: 0, bytes: 1000) == .wait, "first look of the second try")
-    expect(feed(&r, 9.5, pos: -1, frames: 0, bytes: 90_000) == .wait, "bytes arrive: the cache is filling")
-    expect(feed(&r, 11.5, pos: -1, frames: 0, bytes: 400_000) == .wait, "and keeps filling")
-}
-
-func testBytesBuyASlowStartUntilTwentySeconds() {
-    var r = opened()
-    for second in 1...19 {
-        let verdict = feed(&r, TimeInterval(second), pos: -1, frames: 0, bytes: Int64(second) * 100_000)
-        expect(verdict == .wait, "bytes arriving, second \(second)")
-    }
-    expect(feed(&r, 20, pos: -1, frames: 0, bytes: 2_000_000) == .dropped, "20 s without a picture: reload anyway")
-}
-
-func testFrozenPictureWithSoundIsAStop() {
-    var r = opened()
-    play(&r, from: 1, to: 10, frames: true)
-    // Time goes on (the sound), pictures stop at 250.
-    expect(feed(&r, 11, pos: 11_000, frames: 250) == .wait, "1 s of frozen picture")
-    expect(feed(&r, 12, pos: 12_000, frames: 250) == .push, "2 s of frozen picture: nudge")
-    expect(feed(&r, 13, pos: 13_000, frames: 250) == .wait, "3 s")
-    expect(feed(&r, 14, pos: 14_000, frames: 250) == .wait, "4 s")
-    expect(feed(&r, 15, pos: 15_000, frames: 250) == .dropped, "5 s of frozen picture: reload")
-}
-
-func testATimestampJumpWithPicturesIsNotAStop() {
-    var r = opened()
-    play(&r, from: 1, to: 10, frames: true)
-    for second in 11...40 {
-        // The time VLC reports stands still, the pictures keep coming.
-        let verdict = feed(&r, TimeInterval(second), pos: 10_000, frames: Int64(second) * 25)
-        expect(verdict == .wait, "pictures on screen, second \(second)")
-    }
-    expect(r.stats.stalls == 0, "no stall counted")
-}
-
-func testWithoutPictureCountersBytesCarryTheProof() {
-    var r = opened()
-    play(&r, from: 1, to: 10)
-    for second in 11...20 {
-        let verdict = feed(&r, TimeInterval(second), pos: 10_000, bytes: Int64(second) * 100_000)
-        expect(verdict == .wait, "VLC counts no pictures but bytes arrive, second \(second)")
-    }
-}
-
-func testAStopWithDataArrivingIsVlcRefillingAndIsLeftAlone() {
-    var r = opened()
-    for second in 1...10 {
-        feed(&r, TimeInterval(second), pos: Int64(second) * 1000, frames: 0, bytes: Int64(second) * 100_000)
-    }
-    // Everything stops at 10 s but the bytes keep coming: VLC refilling its cache.
-    for second in 11...29 {
-        let verdict = feed(&r, TimeInterval(second), pos: 10_000, frames: 0, bytes: Int64(second) * 100_000)
-        expect(verdict != .dropped, "no reload while the cache refills (second \(second))")
-    }
-    expect(feed(&r, 30, pos: 10_000, frames: 0, bytes: 3_000_000) == .dropped,
-           "stuck after the cache's 10 s plus the margin of 10 s")
-}
-
-func testARefillThatEndsNeverReloaded() {
-    var r = opened()
-    for second in 1...10 {
-        feed(&r, TimeInterval(second), pos: Int64(second) * 1000, frames: Int64(second) * 25,
-             bytes: Int64(second) * 100_000)
-    }
-    for second in 11...18 {
-        let verdict = feed(&r, TimeInterval(second), pos: 10_000, frames: 250, bytes: Int64(second) * 100_000)
-        expect(verdict != .dropped, "refilling, second \(second)")
-    }
-    expect(feed(&r, 19, pos: 11_000, frames: 275, bytes: 1_900_000) == .wait, "it plays again by itself")
-    expect(r.stats.reloads == 0, "no reload was made")
-}
-
-func testWhenTheDataStopsToo() {
-    var r = opened()
-    for second in 1...10 {
-        feed(&r, TimeInterval(second), pos: Int64(second) * 1000, frames: 0, bytes: Int64(second) * 100_000)
-    }
-    // The last bytes came at second 10.
-    for second in 11...14 {
-        let verdict = feed(&r, TimeInterval(second), pos: 10_000, frames: 0, bytes: 1_000_000)
-        expect(verdict != .dropped, "4 s without data is not yet a reload (second \(second))")
-    }
-    expect(feed(&r, 15, pos: 10_000, frames: 0, bytes: 1_000_000) == .dropped, "5 s without data or picture: reload")
-}
-
-func testAFrozenPictureWithSoundAndDataIsStillAStop() {
-    var r = opened()
-    for second in 1...10 {
-        feed(&r, TimeInterval(second), pos: Int64(second) * 1000, frames: Int64(second) * 25,
-             bytes: Int64(second) * 100_000)
-    }
-    var last = TamixLiveVerdict.wait
-    for second in 11...15 {
-        last = feed(&r, TimeInterval(second), pos: Int64(second) * 1000, frames: 250,
-                    bytes: Int64(second) * 100_000)
-    }
-    expect(last == .dropped, "the time goes on, the picture does not: 5 s")
-}
-
-func testAnAudioOnlyChannelIsJudgedByItsTime() {
-    var r = opened()
-    for second in 1...30 {
-        let verdict = feed(&r, TimeInterval(second), pos: Int64(second) * 1000, frames: 0)
-        expect(verdict == .wait, "radio moving, second \(second)")
-    }
-}
-
-func testALongGapMeansTheScreenWasAway() {
-    var r = opened()
-    play(&r, from: 1, to: 10)
-    expect(feed(&r, 100, pos: 10_000) == .wait, "after a long gap nothing is concluded")
-    expect(feed(&r, 101, pos: 10_000) == .wait, "1 s after it")
-    expect(feed(&r, 102, pos: 10_000) == .push, "the count starts from the gap")
-}
-
-func testTheFirstReloadAsksForASmallCacheAndTheNextOpeningTheFullOne() {
-    var r = opened()
-    play(&r, from: 1, to: 3)
-    expect(r.cachingMs == 10_000, "playing: the full level")
-    expect(r.dropped(4) == .reload(after: 0.5), "the first reload of the series")
-    expect(r.cachingMs == 10_000, "reloads keep the full level so the next gap is covered: \(r.cachingMs)")
-    r.opened(4.5)
-    expect(r.cachingMs == 10_000, "once it opened, the next opening is the full level")
-    expect(r.dropped(5) == .reload(after: 1), "a second reload")
-    expect(r.cachingMs == 15_000, "the second reload (and the raised level) ask for the full level: \(r.cachingMs)")
-    var start = opened()
-    expect(start.dropped(7) == .reload(after: 0.5), "the reload before any picture")
-    expect(start.cachingMs == 10_000, "it keeps the full level")
-}
-
-// MARK: - Telemetry
-
-func testBufferingAfterPlayingIsOneStall() {
-    var never = opened()
-    never.buffering(1)
-    expect(never.stats.stalls == 0, "buffering before the first picture is not a stall")
-    var r = opened()
-    play(&r, from: 1, to: 5)
-    r.buffering(5.5)
-    r.buffering(5.8)
-    expect(r.stats.stalls == 1, "repeated buffering is one stall")
-    feed(&r, 6, pos: 6000)
-    expect(near(r.stats.stalledSeconds, 0.5), "its time: \(r.stats.stalledSeconds)")
-}
-
-// MARK: - Buffer
-
-func testBufferLevels() {
-    var fresh = opened()
-    expect(fresh.bufferLevel == 0, "starts at level 0")
-    expect(TamixLiveRecovery.quickStartCachingMs == 0, "the quick start is off")
-    expect(fresh.cachingMs == 10_000, "first opening: the full 10 s")
-    play(&fresh, from: 1, to: 3)
-    expect(fresh.cachingMs == 10_000, "once it played: 10 s")
-    var asked = TamixLiveRecovery(memory: TamixLiveBufferMemory(level: 1, calm: 0))
-    asked.opened(0)
-    expect(asked.cachingMs == 15_000, "a device at level 1 starts with 15 s")
-    let top = TamixLiveRecovery(memory: TamixLiveBufferMemory(level: 2, calm: 0))
-    expect(top.cachingMs == 20_000, "level 2: 20 s")
-    let beyond = TamixLiveRecovery(memory: TamixLiveBufferMemory(level: 9, calm: 0))
-    expect(beyond.bufferLevel == 2, "a remembered level out of range is cut to the top")
-}
-
-func testTwoStopsInAMinuteRaiseTheBuffer() {
-    var r = opened()
-    play(&r, from: 1, to: 3)
-    feed(&r, 4, pos: 3000)
-    expect(r.bufferLevel == 0, "one stop: same level")
-    feed(&r, 5, pos: 4000)
-    feed(&r, 6, pos: 5000)
-    feed(&r, 7, pos: 5000)
-    expect(r.bufferLevel == 1, "second stop within 60 s: level 1")
-    expect(r.cachingMs == 15_000, "the next load asks 15 s")
-    expect(r.stats.bufferLevel == 1, "telemetry has it")
-    expect(r.memory.level == 1, "and the device remembers it")
-    expect(TamixLiveRecovery(memory: r.memory).bufferLevel == 1, "the next channel starts there")
-}
-
-func testStopsAMinuteApartDoNotRaiseIt() {
-    var r = opened()
-    play(&r, from: 1, to: 3)
-    feed(&r, 4, pos: 3000)
-    play(&r, from: 5, to: 69)
-    feed(&r, 70, pos: 69_000)
-    expect(r.stats.stalls == 2, "two stalls: \(r.stats)")
-    expect(r.bufferLevel == 0, "66 s apart: not raised")
-}
-
-func testTheSecondReloadRaisesItOnce() {
-    var r = opened()
-    play(&r, from: 1, to: 3)
-    _ = r.dropped(4)
-    expect(r.bufferLevel == 0, "first reload: same level")
-    _ = r.dropped(5)
-    expect(r.bufferLevel == 1, "second reload of the channel: level 1")
-    _ = r.dropped(6)
-    expect(r.bufferLevel == 1, "the third does not raise it again")
-}
-
-func testTheBufferStopsAtTheTopAndComesDownAfterFiveCalmMinutes() {
-    var top = TamixLiveRecovery(memory: TamixLiveBufferMemory(level: 2, calm: 0))
-    top.opened(0)
-    play(&top, from: 1, to: 3)
-    feed(&top, 4, pos: 3000)
-    feed(&top, 5, pos: 4000)
-    feed(&top, 6, pos: 5000)
-    feed(&top, 7, pos: 5000)
-    expect(top.bufferLevel == 2, "two more stops: it does not go past 20 s")
-
-    var r = TamixLiveRecovery(memory: TamixLiveBufferMemory(level: 1, calm: 0))
-    r.opened(0)
-    play(&r, from: 1, to: 300)
-    expect(r.bufferLevel == 1, "299 s without a stop: not yet")
-    feed(&r, 301, pos: 301_000)
-    expect(r.bufferLevel == 0, "300 s without a stop: one level down")
-    play(&r, from: 302, to: 700)
-    expect(r.bufferLevel == 0, "never below level 0")
-}
-
-func testAStopRestartsTheCalmCount() {
-    var r = TamixLiveRecovery(memory: TamixLiveBufferMemory(level: 1, calm: 0))
-    r.opened(0)
-    play(&r, from: 1, to: 200)
-    feed(&r, 201, pos: 200_000)
-    feed(&r, 202, pos: 200_000)
-    play(&r, from: 203, to: 501)
-    expect(r.bufferLevel == 1, "299 s since the stop: not yet")
-    feed(&r, 502, pos: 502_000)
-    expect(r.bufferLevel == 0, "300 s since the stop: down")
-}
-
-func testTheCalmCountSurvivesAChannelChange() {
-    var r = TamixLiveRecovery(memory: TamixLiveBufferMemory(level: 1, calm: 0))
-    r.opened(0)
-    play(&r, from: 1, to: 200)
-    var next = TamixLiveRecovery(memory: r.memory)
-    next.opened(0)
-    play(&next, from: 1, to: 102)
-    expect(next.bufferLevel == 0, "199 s + 101 s on two channels: down")
 }
 
 func testFaultCountersAreSummedOverReloads() {
@@ -451,37 +371,116 @@ func testFaultCountersAreSummedOverReloads() {
     expect(r.stats.lostPictures == 9, "unknown counters add nothing")
 }
 
+// MARK: - Before opening it
+
+func address(_ text: String) -> URL { URL(string: text)! }
+
+func list(from first: Int, pieces: Int, end: Bool = false, seconds: Int = 10) -> String {
+    var text = "#EXTM3U\r\n#EXT-X-VERSION:3\r\n#EXT-X-TARGETDURATION:\(seconds)\r\n#EXT-X-MEDIA-SEQUENCE:\(first)\r\n"
+    for piece in first..<(first + pieces) { text += "#EXTINF:\(seconds).000,\r\n/hls/\(piece).ts\r\n" }
+    return end ? text + "#EXT-X-ENDLIST\r\n" : text
+}
+
+func testTheFormatOfAnAddress() {
+    expect(TamixLiveFormat.of(address("http://tv.example/live/u/p/7.m3u8")) == .hls, "a list")
+    expect(TamixLiveFormat.of(address("http://tv.example/live/u/p/7.M3U8?token=a.ts")) == .hls, "whatever its query")
+    expect(TamixLiveFormat.of(address("http://tv.example/live/u/p/7.ts")) == .ts, "one connection")
+    expect(TamixLiveFormat.of(address("http://tv.example/u/p/7")) == .ts, "no extension: panels send .ts")
+}
+
+func testTheOptionsVlcGets() {
+    for format in [TamixLiveFormat.hls, .ts] {
+        expect(!format.options.contains { $0.contains("http-continuous") }, "0.40.3: it breaks the counters")
+        expect(format.options.filter { $0.hasPrefix(":network-caching=") }.count == 1, "one cache")
+    }
+    expect(TamixLiveFormat.hls.blindSeconds == 0, "a list has nothing blind")
+    expect(TamixLiveFormat.ts.options.contains(":network-caching=\(Int(TamixLiveFormat.ts.blindSeconds * 1000))"),
+           "one connection is blind for as long as its cache")
+}
+
+func testReadingAList() {
+    let live = TamixHlsList(list(from: 40, pieces: 6))
+    expect(live?.segments == 6 && live?.edge == 46 && live?.targetSeconds == 10, "read: \(String(describing: live))")
+    expect(live?.offAir == false, "on the air")
+    // 301: the filler.
+    expect(TamixHlsList(list(from: 0, pieces: 1, end: true, seconds: 15))?.offAir == true, "15 s that finish: filler")
+    expect(TamixHlsList(list(from: 0, pieces: 360, end: true))?.offAir == false, "an hour that finishes: a programme")
+    expect(TamixHlsList(list(from: 0, pieces: 0))?.offAir == false, "nothing yet: it may be starting")
+    let master = TamixHlsList("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n720.m3u8\n#EXT-X-ENDLIST\n")
+    expect(master?.master == true && master?.offAir == false, "a list of lists says nothing of the channel")
+    expect(TamixHlsList("\u{FEFF}#EXTM3U\n#EXTINF:10,\na.ts\n")?.segments == 1, "with a byte order mark")
+    expect(TamixHlsList("<html>#EXTM3U</html>") == nil, "not a list")
+    expect(TamixHlsList("") == nil, "nothing")
+}
+
+/// 401: many channels lead to the same dead server.
+func test401ADeadServerIsRememberedForTenMinutes() {
+    var memory = TamixSignalMemory()
+    let dead = address("http://dead.example:8080/live/play/tokenA/1")
+    expect(!memory.isDeadServer(dead, 0), "unknown")
+    memory.serverIsDead(dead, 0)
+    expect(memory.isDeadServer(address("http://DEAD.example:8080/other/2.ts"), 5), "another channel, the same server")
+    expect(!memory.isDeadServer(address("http://dead.example/other"), 5), "another port is another server")
+    expect(memory.isDeadServer(dead, 599) && !memory.isDeadServer(dead, 600), "ten minutes")
+    memory.serverIsDead(dead, 700)
+    memory.serverAnswers(dead)
+    expect(!memory.isDeadServer(dead, 701), "it answered: forgotten")
+    memory.serverIsDead(dead, 700)
+    memory.forget()
+    expect(!memory.isDeadServer(dead, 701), "the viewer asked again: looked at again")
+    expect(TamixSignalMemory.server(address("https://a.example/x")) == "a.example:443", "the port of https")
+}
+
+func testAChannelOffTheAirIsSoInBothFormats() {
+    var memory = TamixSignalMemory()
+    memory.channelIsOffAir(address("http://tv.example/live/u/p/7.m3u8"), 0)
+    expect(memory.isOffAir(address("http://tv.example/live/u/p/7.ts"), 1), "its .ts is the same filler")
+    expect(!memory.isOffAir(address("http://tv.example/live/u/p/8.ts"), 1), "another channel is not")
+    expect(!memory.isOffAir(address("http://tv.example/live/u/p/7.ts"), 60), "for a minute")
+}
+
+func testAListThatStopsGrowingIsFrozen() {
+    var memory = TamixSignalMemory()
+    let channel = address("http://tv.example/live/u/p/7.m3u8")
+    let first = TamixHlsList(list(from: 40, pieces: 6))!, next = TamixHlsList(list(from: 41, pieces: 6))!
+    expect(!memory.isFrozen(channel, first, 0), "first look")
+    expect(!memory.isFrozen(channel, first, 29), "20 s of a frozen list is an outage that passes")
+    expect(memory.isFrozen(channel, first, 30), "three pieces late: frozen")
+    expect(!memory.isFrozen(channel, next, 31), "it grew")
+    expect(!memory.isFrozen(channel, next, 60), "and the count starts again")
+    expect(!memory.isFrozen(address("http://tv.example/live/u/p/8.m3u8"), next, 90), "another channel")
+}
+
 testHealthyChannelIsLeftAlone()
-testLevelsOneTwoThree()
-testASecondStopOnTheSameConnectionIsNudgedAgain()
-testServerClosingOrErrorIsAStopNotAnEnd()
+test101TheProvidersSilenceIsNotAStop()
+test101TheCountersGoBlindBeforeThePictureStops()
+testATimestampJumpWithPicturesIsNotAStop()
+testAnAudioOnlyChannelIsJudgedByItsTime()
+testSoundOverBlackIsNotAChannel()
+test104ADeadConnectionIsReloadedWhenItsCushionIsSpent()
+testAShortSilenceWithNoCushionWaitsForTheProvider()
+test206ABriefStopOfAListIsLeftToVlc()
+testAListThatStaysStoppedIsReloaded()
+testAFrozenPictureWithSoundIsAStop()
+testNothingWaitsForever()
+testALongGapMeansTheScreenWasAway()
+test103AClosedConnectionIsOpenedAgainAtOnce()
 testThreeReloadsThenTheSignalIsGivenUp()
-testAnExplicitRefusalGoesStraightToLevelFour()
-testBufferLevels()
-testTheFirstReloadAsksForASmallCacheAndTheNextOpeningTheFullOne()
-testFaultCountersAreSummedOverReloads()
-testTwoStopsInAMinuteRaiseTheBuffer()
-testStopsAMinuteApartDoNotRaiseIt()
-testTheSecondReloadRaisesItOnce()
-testTheBufferStopsAtTheTopAndComesDownAfterFiveCalmMinutes()
-testAStopRestartsTheCalmCount()
-testTheCalmCountSurvivesAChannelChange()
-testOnlyTheWebAnswersLevelFourWhenThereIsAnotherSignal()
+test105AProviderThatRestartsIsWaitedFor()
+test402ARefusalIsNotReloaded()
+test302AFillerIsNotReloaded()
+test403ASilentSignalIsGivenUpWithoutReloads()
+testBytesBuyASlowStartUntilTwentySeconds()
+testOnlyTheWebAnswersWhenThereIsAnotherSignal()
 testBudgetReturnsAfter30SecondsOfPlaying()
 testAStopInsideRestartsTheThirtySeconds()
-testBeforeTheFirstPicture()
-testASecondTryThatDelivers()
-testBytesBuyASlowStartUntilTwentySeconds()
-testFrozenPictureWithSoundIsAStop()
-testATimestampJumpWithPicturesIsNotAStop()
-testWithoutPictureCountersBytesCarryTheProof()
-testAStopWithDataArrivingIsVlcRefillingAndIsLeftAlone()
-testARefillThatEndsNeverReloaded()
-testWhenTheDataStopsToo()
-testAFrozenPictureWithSoundAndDataIsStillAStop()
-testAnAudioOnlyChannelIsJudgedByItsTime()
-testALongGapMeansTheScreenWasAway()
-testBufferingAfterPlayingIsOneStall()
+testFaultCountersAreSummedOverReloads()
+testTheFormatOfAnAddress()
+testTheOptionsVlcGets()
+testReadingAList()
+test401ADeadServerIsRememberedForTenMinutes()
+testAChannelOffTheAirIsSoInBothFormats()
+testAListThatStopsGrowingIsFrozen()
 
 // MARK: - Picture in Picture
 
@@ -526,7 +525,7 @@ func testTheAntifreezeSeesTheRightPictureCounter() {
 
 /// A live channel in the PiP mode whose counter moves is never read as a stop.
 func testAMovingPipCounterKeepsTheAntifreezeQuiet() {
-    var r = opened()
+    var r = opened(.ts)
     var delivered: Int64 = 0
     for t in 1...12 {
         delivered += 25

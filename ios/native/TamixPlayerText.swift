@@ -61,8 +61,8 @@ enum TamixPlayerText {
                 "El proveedor rechaza la cuenta: puede haber caducado, estar en uso o no incluir este canal.",
                 "The provider rejects the account: it may have expired, be in use or not include this channel."
             )
-        case .channel:
-            text = pick("Este canal está caído ahora mismo.", "This channel is down right now.")
+        case .channel, .offAir:
+            text = pick("Este canal no está emitiendo ahora.", "This channel is not broadcasting now.")
         case .network, .unknown:
             text = pick("Se ha cortado la conexión con el canal.", "The connection to the channel was lost.")
         }

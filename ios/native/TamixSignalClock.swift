@@ -9,6 +9,10 @@ struct TamixLiveSample {
     let frames: Int64?
     /// Bytes VLC has read from the provider; nil when VLC does not say.
     let bytes: Int64?
+    /// Pictures VLC has decoded (nil when it does not say), and whether the
+    /// stream announces a picture at all: a radio is only sound.
+    var decoded: Int64? = nil
+    var hasVideo = false
     /// Telemetry only (totals of the connection, nil when VLC does not say):
     /// pictures lost, corrupted data packets, discontinuities.
     var lost: Int64? = nil
@@ -18,24 +22,35 @@ struct TamixLiveSample {
 
 /// What one look at a live stream decides.
 enum TamixLiveVerdict: Equatable {
-    /// Nothing to do yet (also: it is moving).
+    /// Nothing to do (also: it is moving, or VLC is filling its cache).
     case wait
-    /// Level 2: nudge the player (play again); keep the connection and the signal.
-    case push
-    /// The stream has stopped for good: reload it (`TamixLiveRecovery.dropped`).
+    /// The stream has stopped for good (`TamixLiveRecovery.dropped`).
     case dropped
+}
+
+/// How a live stream came to its end.
+enum TamixLiveEnd: Equatable {
+    /// `look` found it stopped.
+    case still
+    /// VLC finished it: the provider closed, or a piece of the list failed.
+    case closed
+    /// The provider answered with this HTTP status.
+    case refused(Int)
 }
 
 /// What to do about a stream that has stopped for good.
 enum TamixLiveStep: Equatable {
-    /// Level 3: the SAME signal again, after this many seconds.
+    /// The SAME signal again, after this many seconds.
     case reload(after: TimeInterval)
-    /// Level 4: the reloads did not hold; the signal is given up (another
-    /// signal if there is one, else the slow retries of TamixReconnectPolicy).
-    case switchSignal
+    /// The signal is given up: another one if the web has it, else the slow
+    /// retries of TamixReconnectPolicy.
+    case giveUp
+    /// The channel is not broadcasting: another signal, or say so. Trying the
+    /// same one again would only be a loop.
+    case offAir
 }
 
-/// Who answers level 4.
+/// Who answers a signal that is given up.
 enum TamixLiveEscalation: Equatable {
     /// The web may have another signal of the channel: tell it.
     case askWeb
@@ -46,16 +61,12 @@ enum TamixLiveEscalation: Equatable {
 
 /// What the antifreeze counted in one viewing (log and `closed` event; no UI).
 struct TamixAntifreezeStats: Equatable {
-    /// Stops of the picture after it had played (VLC `.buffering` after
-    /// `.playing`, or a stream found still).
+    /// Stops of the picture after it had played, and how long they lasted.
     var stalls = 0
     var stalledSeconds: TimeInterval = 0
-    /// Level 2 nudges, level 3 reloads and level 4 escalations.
-    var pushes = 0
+    /// Reloads of the same signal and signals given up.
     var reloads = 0
     var switches = 0
-    /// The buffer level in force now (0 = the base one).
-    var bufferLevel = 0
     /// What VLC counted wrong on the way (sums over the reloads of a viewing;
     /// libvlc may leave the last two at 0 outside stream output).
     var lostPictures = 0
@@ -65,139 +76,84 @@ struct TamixAntifreezeStats: Equatable {
     var stalledMs: Double { stalledSeconds * 1000 }
 }
 
-/// What a device remembers of its buffer between channels, in memory for the
-/// run of the app (TamixStream keeps it; nothing is written to disk).
-struct TamixLiveBufferMemory: Equatable {
-    var level = 0
-    /// Seconds played without a stop since the last one (counts toward going down).
-    var calm: TimeInterval = 0
-}
-
 /// The antifreeze of a live stream: what to do, and when, when the picture
-/// stops. The same levels, numbers and reasons as the web's
-/// LiveSignalWatchdog and Android's TamixSignalWatchdog (the TS `.ts` live
-/// of a provider cuts now and then; the viewer must see a blink, not a stop).
-/// Foundation only: tests/main.swift runs it without a Mac project.
+/// stops. Foundation only: tests/main.swift runs it without a Mac project.
 ///
-/// A stop is a stream that does not move: no new time, and no new pictures
-/// (bytes while nothing has been shown yet).
+/// The cushion is VLC's (TamixLiveFormat.options) and this only steps in when
+/// it has run out (22-dic-2026). There is ONE player and a reload throws away
+/// whatever VLC still holds, so reloading "just in case" IS the cut: up to
+/// 0.40.14 a silence of 5 s was a reload, and providers are silent for 9-11 s
+/// of every 10 while the picture goes on.
 ///
-///   N0 prevention: a big, adaptive network cache (`bufferLevelsMs`).
-///   N1 under `pushAfter` of stop: nothing.
-///   N2 `pushAfter`: play again. Nothing is closed, nothing changes.
-///   N3 `reloadAfter` (`startReloadAfter` before the first picture), or the
-///      server closed the stream, or VLC said error: the SAME signal again,
-///      its connection and media closed first (the provider admits a few),
-///      after `reloadWaits`; `maxReloads` times.
-///   N4 only when those reloads did not hold: another signal, or the slow
-///      retries and the failure that were already there. An explicit refusal
-///      of the provider (HTTP 404, 5xx...) goes straight here (`refused`).
+///   - The picture moves, or VLC's counters are only blind
+///     (TamixLiveFormat.blindSeconds): nothing, ever.
+///   - It has stopped: VLC gets time to fill its cache (`listStop`, or the
+///     provider's silence over `silence`; `longestStop` at most). Then the
+///     SAME signal again.
+///   - VLC says it ended: that comes after its last picture, so the same
+///     signal again at once. `reloadWaits.count` times; the budget comes back
+///     after `sustained` of playing.
+///   - Sound over black (`soundOnly`): the signal is given up as well.
+///   - No picture at all in `startAfter`: the signal is given up, without
+///     reloading the same one.
 ///
-/// Before the first picture of a viewing there is ONE reload, `startReloadAfter`
-/// (7 s) into a silent start, and a second silent `startRetryAfter` (2 s) later
-/// the signal is given up: about 10 s in all.
-///
-/// The budget of reloads comes back after `sustained` of playing.
-///
-/// The buffer: VLC shows nothing until it has `network-caching` of stream, so
-/// a big cache is a late start and no freezes. It has three levels; two stops
-/// within `raiseWindow`, or the second reload of a channel, raise it (the next
-/// (re)load uses it); `calmToLower` of playing without a stop lowers it. The
-/// full level is used from the first opening (`quickStartCachingMs` is 0: the
-/// start may take up to the cache; set it to a small cache to start sooner at
-/// the price of an unprotected first stretch).
-///
-/// The picture is never reloaded while VLC's cache still serves it: nothing
-/// here acts on the server closing before VLC says `.ended` (only after its
-/// decoders have emptied), only on a picture that has stopped. A stop whose
-/// data is still arriving is VLC refilling its cache: it is left alone up to
-/// the cache plus `refillMargin`.
+/// Whether the channel is on the air at all is looked at before VLC opens it
+/// (TamixSignalProbe): VLC alone takes 25 s to give up on a dead server and
+/// plays a filler to its end.
 struct TamixLiveRecovery {
-    /// A stop of this long gets a nudge. Not measured: adjust here.
-    static let pushAfter: TimeInterval = 2
-    /// A stop of this long gets a reload (the viewer has waited long enough).
-    static let reloadAfter: TimeInterval = 5
-    /// No picture yet and nothing arriving: first frames land in 2-5 s, 7 s
-    /// leaves margin (the first try).
-    static let startReloadAfter: TimeInterval = 7
-    /// The same, for the try after the one reload before the first picture.
-    static let startRetryAfter: TimeInterval = 2
-    /// Reloads of the same signal before its first picture (then it is given up).
-    static let maxStartReloads = 1
-    /// No picture yet but bytes keep coming (the cache fills): at least this
-    /// long (and the cache plus 10 s), then it is given up as stuck.
+    /// No picture yet and nothing arriving.
+    static let startAfter: TimeInterval = 10
+    /// No picture yet but bytes keep coming (a slow network).
     static let startPatience: TimeInterval = 20
-    /// Waits before each reload; it grows so a provider that is down is not
-    /// hammered. `maxReloads` of them are used, the rest is headroom.
-    static let reloadWaits: [TimeInterval] = [0.5, 1, 2, 4]
-    /// Reloads of the same signal before it is given up.
-    static let maxReloads = 3
+    /// Lists: a picture stopped this long. After 20 s of a frozen list VLC
+    /// comes back by itself in under 2 s.
+    static let listStop: TimeInterval = 6
+    /// One connection: the provider silent this long, with the cache empty.
+    /// The longest silence of a healthy channel was 10.8 s.
+    static let silence: TimeInterval = 12
+    /// One connection: how much before its cache runs out a dead one is left
+    /// (measured: the picture lasts 6.4 s after the counters stand still).
+    static let lastSecond: TimeInterval = 1
+    /// Stopped with data trickling in: the most VLC gets to come back.
+    static let longestStop: TimeInterval = 25
+    /// The time goes on (the sound) and the picture does not.
+    static let frozenPicture: TimeInterval = 5
+    /// Sound without a single decoded picture, in a stream that announces one:
+    /// a copy this phone cannot show (its codec, or scrambled). VLC goes on
+    /// with the sound over black and never complains. Longer than the counters
+    /// of one connection can be blind, and than a wait for a key frame.
+    static let soundOnly: TimeInterval = 8
+    /// Waits before each reload of the same signal. The first one has the
+    /// picture already stopped: it does not wait.
+    static let reloadWaits: [TimeInterval] = [0, 1, 3]
     /// Playing this long without a stop gives the budget back.
     static let sustained: TimeInterval = 30
-    /// A still time over this counts as a stall (telemetry only).
-    static let noticed: TimeInterval = 1
+    /// A still time over this counts as a stop.
+    static let noticed: TimeInterval = 1.5
     /// A longer gap between two looks means the screen was away: start over.
     static let awayGap: TimeInterval = 5
-    /// `network-caching` of live channels by level, in ms (films keep their
-    /// own). 2000 before the antifreeze. VLC 3.0.x holds the picture until
-    /// that much stream has arrived (es_out.c), and its limit is 60000.
-    /// Alejandro (3-dic-2026) accepts ~10 s behind the live if it ends the stops.
-    static let bufferLevelsMs = [10_000, 15_000, 20_000]
-    /// First opening of a channel at the base level: a small cache, so the
-    /// picture does not wait for the big one (0: no, the full level from the
-    /// start; Alejandro, 3-dic-2026: the start may be slow, the cuts may not).
-    static let quickStartCachingMs = 0
-    /// The first reload of a series (the picture had stopped, the cache is
-    /// empty anyway) asks for this small cache, so the picture is back in
-    /// seconds instead of after a full refill; the next reload, and the next
-    /// opening, have the full level again. The price is a small cache until
-    /// then. 0: reloads ask for the full level.
-    static let reloadCachingMs = 0
-    /// Stopped picture, data still arriving: VLC is refilling its cache; it
-    /// gets the cache's time plus this many seconds before it is called stuck.
-    static let refillMargin: TimeInterval = 10
-    /// `clock-jitter` of live channels, ms; nil leaves VLC's 5000. NOT
-    /// raised: in es_out.c a late PCR inside this margin flushes the cache
-    /// and rebuffers (ES_OUT_RESET_PCR), beyond it the clock just resets; a
-    /// bigger margin sends more late PCRs to the flushing branch. Only for
-    /// trying it on a device.
-    static let clockJitterMs: Int? = nil
+    /// A stream that lasts less than this, sent whole in its first seconds
+    /// (`fillerBurst`), is the provider's filler and not a channel.
+    static let fillerSeconds: TimeInterval = 60
+    static let fillerBurst: TimeInterval = 5
     /// Read VLC's lost pictures / corrupted packets / discontinuities (telemetry).
     static let faultCounters = true
-    /// This many stops within `raiseWindow` raise the buffer one level...
-    static let stallsToRaise = 2
-    static let raiseWindow: TimeInterval = 60
-    /// ...and so does entering a reload for this many times in a channel.
-    static let raiseOnReload = 2
-    /// Playing this long without a stop lowers it one level (never below 0).
-    static let calmToLower: TimeInterval = 300
-    /// `:http-continuous` on live channels: OFF. In VLC 3.0.x it makes the http
-    /// access read in its live mode, and measured with libvlc 3.0.21 on real
-    /// channels (4-dic-2026) the player's time, its `displayedPictures` and its
-    /// TimeChanged events then refresh only every 1-4 s (0.3 s without it) while
-    /// the picture itself plays: this watchdog read that as a stop every 2 s
-    /// (nudge, stall count, spinner) and the iPhone cut all the time (0.40.3).
-    static let httpContinuous = false
 
+    let format: TamixLiveFormat
     /// Reloads spent since the budget was last full.
     private(set) var reloads = 0
     private(set) var stats = TamixAntifreezeStats()
-    /// 0...`bufferLevelsMs.count - 1`.
-    private(set) var bufferLevel = 0
-    private var calm: TimeInterval = 0
-    private var recentStalls: [TimeInterval] = []
-    /// Reloads made before the first picture.
-    private var startReloads = 0
-    /// A reload was decided and has not opened yet.
-    private var reloadPending = false
-    /// Last time bytes arrived from the provider.
-    private var dataAt: TimeInterval = 0
+    /// Something played in this viewing (survives reloads).
+    private(set) var playedOnce = false
     private var lastLost: Int64?
     private var lastCorrupted: Int64?
     private var lastDiscontinuities: Int64?
 
     private var openedAt: TimeInterval = 0
     private var lookedAt: TimeInterval?
+    /// Last time bytes arrived from the provider.
+    private var dataAt: TimeInterval = 0
+    /// Last time VLC's time or its pictures moved, and only its pictures.
     private var aliveAt: TimeInterval = 0
     private var videoAt: TimeInterval = 0
     private var position: Int64 = -1
@@ -207,38 +163,25 @@ struct TamixLiveRecovery {
     private var started = false
     /// Pictures have been seen moving on this connection.
     private var videoSeen = false
-    private var pushed = false
-    /// Something played in this viewing (survives reloads).
-    private var playedOnce = false
     private var healthySince: TimeInterval?
     private var stallSince: TimeInterval?
     private var refilled = false
+    private var startedAt: TimeInterval = 0
+    /// The signal was only sound over black (`soundOnly`): it never played.
+    private(set) var pictureless = false
 
-    init(memory: TamixLiveBufferMemory = TamixLiveBufferMemory()) {
-        bufferLevel = min(max(memory.level, 0), TamixLiveRecovery.bufferLevelsMs.count - 1)
-        calm = memory.calm
-        stats.bufferLevel = bufferLevel
+    init(format: TamixLiveFormat = .hls) {
+        self.format = format
     }
 
-    /// What to remember for the next channel.
-    var memory: TamixLiveBufferMemory {
-        TamixLiveBufferMemory(level: bufferLevel, calm: calm)
-    }
-
-    /// `network-caching` for the next (re)load, in ms.
-    var cachingMs: Int {
-        let full = TamixLiveRecovery.bufferLevelsMs[bufferLevel]
-        let quick = TamixLiveRecovery.quickStartCachingMs
-        if !playedOnce && bufferLevel == 0 && quick > 0 { return min(full, quick) }
-        let small = TamixLiveRecovery.reloadCachingMs
-        if playedOnce && reloadPending && reloads == 1 && small > 0 { return min(full, small) }
-        return full
-    }
-
-    /// Level 4 belongs to the web when it may have another signal.
+    /// A signal that is given up belongs to the web when it may have another.
     static func escalation(failover: Bool, alreadyAsked: Bool) -> TamixLiveEscalation {
         failover && !alreadyAsked ? .askWeb : .retryAlone
     }
+
+    /// The first reload of a stream that was playing: the address worked a
+    /// moment ago, so it opens at once instead of being looked at first.
+    var reopensAtOnce: Bool { playedOnce && reloads == 1 }
 
     /// A connection opens (or opens again): no picture yet.
     mutating func opened(_ now: TimeInterval) {
@@ -246,15 +189,13 @@ struct TamixLiveRecovery {
         lookedAt = nil
         aliveAt = now
         videoAt = now
+        dataAt = now
         position = -1
         frames = nil
         bytes = nil
         started = false
         videoSeen = false
-        pushed = false
         healthySince = nil
-        reloadPending = false
-        dataAt = now
         lastLost = nil
         lastCorrupted = nil
         lastDiscontinuities = nil
@@ -272,21 +213,33 @@ struct TamixLiveRecovery {
         return refilled
     }
 
-    /// VLC said `.buffering`: a stop if it had played.
-    mutating func buffering(_ now: TimeInterval) {
-        if playedOnce { beginStall(now) }
-    }
-
-    /// The viewing ends: a stall still open is closed.
+    /// The viewing ends: a stop still open is closed.
     mutating func finish(_ now: TimeInterval) {
         endStall(now)
+    }
+
+    /// Whether the picture is going, as far as VLC lets it be known: its
+    /// counters standing still is not a stop until the blind time is over.
+    func isMoving(_ now: TimeInterval) -> Bool {
+        started && stopped(now) < TamixLiveRecovery.noticed
+    }
+
+    /// The sound goes on over a picture that does not: VLC is publishing its
+    /// counters, so nothing is blind. (Both move in the same look when all is
+    /// well; one look apart is only the timing of VLC's thread.)
+    private var pictureFrozen: Bool {
+        videoSeen && aliveAt - videoAt >= TamixLiveRecovery.noticed
+    }
+
+    /// Seconds the picture has been stopped (0 while it may still be moving).
+    private func stopped(_ now: TimeInterval) -> TimeInterval {
+        pictureFrozen ? now - videoAt : max(0, now - aliveAt - format.blindSeconds)
     }
 
     /// One look at the stream. Call it once a second while it is open.
     mutating func look(_ sample: TamixLiveSample) -> TamixLiveVerdict {
         let now = sample.now
-        let previous = lookedAt
-        let away = previous.map { now - $0 > TamixLiveRecovery.awayGap } ?? false
+        let away = lookedAt.map { now - $0 > TamixLiveRecovery.awayGap } ?? false
         lookedAt = now
         let positionMoved = sample.positionMs >= 0 && sample.positionMs != position
         let framesMoved = frames != nil && sample.frames != nil && sample.frames != frames
@@ -294,17 +247,10 @@ struct TamixLiveRecovery {
         if sample.positionMs >= 0 { position = sample.positionMs }
         frames = sample.frames
         bytes = sample.bytes
-        if bytesMoved { dataAt = now }
-        let lostNow = TamixLiveRecovery.growth(sample.lost, &lastLost)
-        let corruptedNow = TamixLiveRecovery.growth(sample.corrupted, &lastCorrupted)
-        let breaksNow = TamixLiveRecovery.growth(sample.discontinuities, &lastDiscontinuities)
-        stats.lostPictures += lostNow
-        stats.corruptedPackets += corruptedNow
-        stats.discontinuities += breaksNow
-        if framesMoved {
-            videoSeen = true
-            videoAt = now
-        }
+        stats.lostPictures += TamixLiveRecovery.growth(sample.lost, &lastLost)
+        stats.corruptedPackets += TamixLiveRecovery.growth(sample.corrupted, &lastCorrupted)
+        stats.discontinuities += TamixLiveRecovery.growth(sample.discontinuities, &lastDiscontinuities)
+        if framesMoved { videoSeen = true }
         if away {
             // The screen was off: nothing is known about the gap.
             aliveAt = now
@@ -313,34 +259,34 @@ struct TamixLiveRecovery {
             healthySince = nil
             return .wait
         }
-        // Shown so far: time or pictures. Bytes alone prove a picture only
-        // before the first one (a slow start) or when VLC counts no pictures.
-        let shown = positionMoved || framesMoved
-        if shown && !started {
+        if bytesMoved { dataAt = now }
+        if positionMoved || framesMoved {
+            aliveAt = now
+            if !started { startedAt = now }
             started = true
             playedOnce = true
         }
-        if started {
-            if shown || (sample.frames == nil && bytesMoved) { aliveAt = now }
-        } else if shown || bytesMoved {
-            aliveAt = now
+        if positionMoved, sample.hasVideo, sample.decoded == 0, !videoSeen,
+           now - startedAt >= TamixLiveRecovery.soundOnly {
+            pictureless = true
+            return .dropped
         }
-        // With pictures counted, audio that goes on over a frozen picture is
-        // still a stop: the picture's own clock decides.
-        let quiet = started && videoSeen ? now - videoAt : now - aliveAt
+        if framesMoved { videoAt = now }
 
-        if started && quiet < TamixLiveRecovery.noticed {
+        guard started else {
+            let waited = now - max(openedAt, dataAt)
+            return waited >= TamixLiveRecovery.startAfter
+                || now - openedAt >= TamixLiveRecovery.startPatience ? .dropped : .wait
+        }
+        if format == .ts, !pictureFrozen, now - dataAt >= TamixLiveRecovery.silence,
+           now - aliveAt >= format.blindSeconds - TamixLiveRecovery.lastSecond {
+            // The connection is dead and the picture is at its last second:
+            // the new one repeats more than that, so waiting only adds a stop.
+            return .dropped
+        }
+        let still = stopped(now)
+        guard still >= TamixLiveRecovery.noticed else {
             endStall(now)
-            // It moves again: the next stop gets its nudge too.
-            pushed = false
-            if let before = previous, bufferLevel > 0 {
-                calm += now - before
-                if calm >= TamixLiveRecovery.calmToLower {
-                    bufferLevel -= 1
-                    stats.bufferLevel = bufferLevel
-                    calm = 0
-                }
-            }
             if let since = healthySince {
                 if now - since >= TamixLiveRecovery.sustained {
                     reloads = 0
@@ -350,60 +296,52 @@ struct TamixLiveRecovery {
             } else {
                 healthySince = now
             }
-        } else {
-            healthySince = nil
-            if started { beginStall(now - quiet) }
+            return .wait
         }
-
-        if !started {
-            let limit = startReloads == 0
-                ? TamixLiveRecovery.startReloadAfter : TamixLiveRecovery.startRetryAfter
-            let patience = max(TamixLiveRecovery.startPatience, Double(cachingMs) / 1000 + 10)
-            let slow = quiet >= limit
-            let hopeless = now - openedAt >= patience
-            return slow || hopeless ? .dropped : .wait
+        healthySince = nil
+        beginStall(now - still)
+        if still >= TamixLiveRecovery.longestStop { return .dropped }
+        if pictureFrozen {
+            return still >= TamixLiveRecovery.frozenPicture ? .dropped : .wait
         }
-        if quiet >= TamixLiveRecovery.reloadAfter {
-            // Everything stopped but data still arriving: VLC is refilling its
-            // cache, and a reload would only start that again.
-            let refilling = now - aliveAt >= TamixLiveRecovery.noticed
-                && now - dataAt < TamixLiveRecovery.reloadAfter
-            let stuck = quiet >= Double(cachingMs) / 1000 + TamixLiveRecovery.refillMargin
-            if !refilling || stuck { return .dropped }
+        switch format {
+        case .hls: return still >= TamixLiveRecovery.listStop ? .dropped : .wait
+        case .ts: return now - dataAt >= TamixLiveRecovery.silence ? .dropped : .wait
         }
-        if quiet >= TamixLiveRecovery.pushAfter && !pushed {
-            pushed = true
-            stats.pushes += 1
-            return .push
-        }
-        return .wait
     }
 
-    /// The stream stopped for good: found still by `look`, closed by the
-    /// server (VLC `.ended` on a live channel, which never ends) or failed.
-    mutating func dropped(_ now: TimeInterval) -> TamixLiveStep {
-        let waits = TamixLiveRecovery.reloadWaits
-        if !playedOnce {
-            // No picture yet in this viewing: one reload, then the signal is given up.
-            guard startReloads < TamixLiveRecovery.maxStartReloads else {
-                stats.switches += 1
-                return .switchSignal
-            }
-            startReloads += 1
-            countReload()
-            reloadPending = true
-            return .reload(after: waits[0])
+    /// The stream stopped for good.
+    mutating func dropped(_ now: TimeInterval, _ end: TamixLiveEnd = .still) -> TamixLiveStep {
+        if case .refused(let status) = end, !TamixLiveRecovery.mayPass(status) || !playedOnce {
+            // The same address will say it again.
+            stats.switches += 1
+            return .giveUp
         }
-        beginStall(now)
-        if reloads < TamixLiveRecovery.maxReloads {
-            let wait = waits[min(reloads, waits.count - 1)]
-            reloads += 1
-            countReload()
-            reloadPending = true
-            return .reload(after: wait)
+        if end == .closed, format == .ts, now - openedAt < TamixLiveRecovery.fillerSeconds,
+           bytes != nil, dataAt - openedAt < TamixLiveRecovery.fillerBurst {
+            stats.switches += 1
+            return .offAir
         }
-        stats.switches += 1
-        return .switchSignal
+        if pictureless {
+            // The same copy would be as black again, in its other format too:
+            // nothing to watch, so it is told like a channel off the air.
+            stats.switches += 1
+            return .offAir
+        }
+        if playedOnce { beginStall(now) }
+        guard playedOnce, reloads < TamixLiveRecovery.reloadWaits.count else {
+            stats.switches += 1
+            return .giveUp
+        }
+        reloads += 1
+        stats.reloads += 1
+        return .reload(after: TamixLiveRecovery.reloadWaits[reloads - 1])
+    }
+
+    /// A refusal a channel that was playing may come back from: the provider
+    /// is restarting (5xx) or asks to wait.
+    private static func mayPass(_ status: Int) -> Bool {
+        status == 408 || status == 429 || (500..<600).contains(status)
     }
 
     /// How much a VLC counter grew since the last look (counters belong to one
@@ -414,38 +352,10 @@ struct TamixLiveRecovery {
         return Int(value - before)
     }
 
-    /// The provider refused outright (HTTP 404, 5xx...): reloading the same
-    /// address will not change it. Straight to level 4.
-    mutating func refused(_ now: TimeInterval) -> TamixLiveStep {
-        if playedOnce { beginStall(now) }
-        stats.switches += 1
-        return .switchSignal
-    }
-
-    private mutating func countReload() {
-        stats.reloads += 1
-        if stats.reloads == TamixLiveRecovery.raiseOnReload { raiseBuffer() }
-    }
-
-    private mutating func raiseBuffer() {
-        calm = 0
-        if bufferLevel < TamixLiveRecovery.bufferLevelsMs.count - 1 {
-            bufferLevel += 1
-            stats.bufferLevel = bufferLevel
-        }
-    }
-
     private mutating func beginStall(_ since: TimeInterval) {
         guard stallSince == nil else { return }
         stallSince = since
         stats.stalls += 1
-        calm = 0
-        recentStalls.removeAll { since - $0 >= TamixLiveRecovery.raiseWindow }
-        recentStalls.append(since)
-        if recentStalls.count >= TamixLiveRecovery.stallsToRaise {
-            recentStalls.removeAll()
-            raiseBuffer()
-        }
     }
 
     private mutating func endStall(_ now: TimeInterval) {

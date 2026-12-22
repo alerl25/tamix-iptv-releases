@@ -13,6 +13,9 @@ enum TamixStreamFailure {
     case account
     /// The channel itself is down (404).
     case channel
+    /// The provider answers and there is nothing to watch: its filler, or a
+    /// server that takes no connections (live channels only).
+    case offAir
     case unknown
 
     /// Same table as Android's TamixStreamFailure.
@@ -30,7 +33,9 @@ enum TamixStreamFailure {
 
     /// Another signal of the channel is worth trying at once. A refused or busy
     /// account is often the previous connection still counted: those wait.
-    var signalMayBeDown: Bool { self == .network || self == .server || self == .channel }
+    var signalMayBeDown: Bool {
+        self == .network || self == .server || self == .channel || self == .offAir
+    }
 
     /// The kind the web understands (`NativePlayerErrorKind`).
     var kind: String { self == .unknown ? "unknown" : "network" }
@@ -42,28 +47,34 @@ enum TamixStreamFailure {
 struct TamixReconnectPolicy {
     private(set) var attempts = 0
 
-    /// Seconds before the next attempt; nil to give up.
-    mutating func nextDelay(_ failure: TamixStreamFailure, live: Bool) -> TimeInterval? {
-        let delays = TamixReconnectPolicy.delays(failure, live: live)
+    /// Seconds before the next attempt; nil to give up. `played`: it showed a
+    /// picture in this viewing.
+    mutating func nextDelay(_ failure: TamixStreamFailure, live: Bool, played: Bool) -> TimeInterval? {
+        let delays = TamixReconnectPolicy.delays(failure, live: live, played: played)
         guard attempts < delays.count else { return nil }
         attempts += 1
         return delays[attempts - 1]
     }
 
-    func maxAttempts(_ failure: TamixStreamFailure, live: Bool) -> Int {
-        TamixReconnectPolicy.delays(failure, live: live).count
+    func maxAttempts(_ failure: TamixStreamFailure, live: Bool, played: Bool) -> Int {
+        TamixReconnectPolicy.delays(failure, live: live, played: played).count
     }
 
     /// Playback has been stable for a while, or the viewer asked again.
     mutating func reset() { attempts = 0 }
 
-    private static func delays(_ failure: TamixStreamFailure, live: Bool) -> [TimeInterval] {
+    private static func delays(_ failure: TamixStreamFailure, live: Bool, played: Bool) -> [TimeInterval] {
         switch failure {
-        case .network, .server: return live ? [1, 2, 4, 8, 15, 20, 30, 30] : [1.5, 3]
+        case .network, .server:
+            guard live else { return [1.5, 3] }
+            // A channel that was playing comes back; one that never showed a
+            // picture gets a second chance and then the reason on screen.
+            return played ? [1, 2, 4, 8, 15, 20, 30, 30] : [2]
         case .accountBusy: return live ? [3, 6, 10, 15] : [3, 6]
         // A 403 right after a zap is often the previous connection still counted.
         case .account: return live ? [3, 8] : []
-        case .channel: return live ? [1.5, 4] : []
+        case .channel: return live && played ? [1.5, 4] : []
+        case .offAir: return []
         case .unknown: return live ? [1, 3] : []
         }
     }

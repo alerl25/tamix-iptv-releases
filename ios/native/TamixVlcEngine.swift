@@ -6,10 +6,9 @@ import UIKit
 protocol TamixVlcEngineOwner: AnyObject {
     func engineTime(_ ms: Int64)
     func enginePlayingChanged()
-    func engineEnded()
+    /// `httpStatus`, `connectionFailed`: what VLC's log said before it.
+    func engineEnded(httpStatus: Int, connectionFailed: Bool)
     func engineFailed(httpStatus: Int, connectionFailed: Bool)
-    /// VLC went back to buffering (the picture stops until it is full).
-    func engineBuffering()
 }
 
 /// What VLC counts of the open stream (`VLCMedia.statistics`): lets the
@@ -17,6 +16,8 @@ protocol TamixVlcEngineOwner: AnyObject {
 struct TamixVlcCounters {
     /// Pictures put on the screen.
     let frames: Int64
+    /// Pictures decoded, whether or not they reached the screen.
+    let decoded: Int64
     /// Bytes read from the provider.
     let bytes: Int64
     /// Telemetry: pictures lost, corrupted packets and discontinuities.
@@ -128,17 +129,20 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
         bridge = made
     }
 
-    /// `cachingMs`: the `network-caching` of a live channel (TamixLiveRecovery).
+    /// `url`: where the stream is (a live list's is the one its redirect led
+    /// to). `options`: those of a live channel (TamixLiveFormat).
     /// `render`: how the picture reaches the screen; another one than the
     /// stream in the engine has changes the player (see the class comment).
-    func open(_ request: TamixPlayRequest, atMs: Int64, cachingMs: Int, render wanted: TamixRender = .normal) {
+    func open(
+        _ request: TamixPlayRequest, url: URL, atMs: Int64, options: [String] = [], render wanted: TamixRender = .normal
+    ) {
         disarm()
         cancelHandover()
         let next: TamixRender = wanted == .pip && bridge != nil ? .pip : .normal
         let old = player
         if next == render {
             old.stop()
-            begin(request, atMs: atMs, cachingMs: cachingMs)
+            begin(request, url: url, atMs: atMs, options: options)
             return
         }
         // Another player: this one closes its connection first.
@@ -149,10 +153,10 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
         render = next
         isOpen = true
         guard busy else {
-            begin(request, atMs: atMs, cachingMs: cachingMs)
+            begin(request, url: url, atMs: atMs, options: options)
             return
         }
-        handover = { [weak self] in self?.begin(request, atMs: atMs, cachingMs: cachingMs) }
+        handover = { [weak self] in self?.begin(request, url: url, atMs: atMs, options: options) }
         let timeout = DispatchWorkItem { [weak self] in self?.runHandover() }
         handoverTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + TamixVlcEngine.handoverLimit, execute: timeout)
@@ -177,9 +181,9 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
     }
 
     /// Opens the stream in the player of the current render.
-    private func begin(_ request: TamixPlayRequest, atMs: Int64, cachingMs: Int) {
+    private func begin(_ request: TamixPlayRequest, url: URL, atMs: Int64, options: [String]) {
         if stopping === player { stopping = nil }
-        let next = makeMedia(request, atMs: atMs, cachingMs: cachingMs)
+        let next = makeMedia(request, url: url, atMs: atMs, options: options)
         media = next
         player.media = next
         log.reset()
@@ -214,34 +218,22 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
     }
 
     /// VLC only lets a stream set these two headers; it has no Origin.
-    private func makeMedia(_ request: TamixPlayRequest, atMs: Int64, cachingMs: Int) -> VLCMedia {
-        let media = VLCMedia(url: request.url)
+    private func makeMedia(_ request: TamixPlayRequest, url: URL, atMs: Int64, options: [String]) -> VLCMedia {
+        let media = VLCMedia(url: url)
         if let agent = request.userAgent, !agent.isEmpty {
             media.addOption(":http-user-agent=\(agent)")
         }
         if let referer = request.headers.first(where: { $0.key.lowercased() == "referer" })?.value {
             media.addOption(":http-referrer=\(referer)")
         }
-        // Live: the antifreeze's cache (level 0 of its defences), which VLC
-        // fills before it shows a picture; films keep a quick start. Checked in
-        // the source of VLC 3.0.x (3-dic-2026), not on a device: the http
-        // access takes its PTS delay from `network-caching` alone, so
-        // `live-caching` (capture devices) and `file-caching` do nothing here.
-        media.addOption(":network-caching=\(request.isLive ? cachingMs : 1200)")
-        // Of the two http modules in 3.0.x, `http-reconnect` belongs to the old
-        // one (score 0), which the new one (score 2, the one whose errors
-        // TamixVlcLog reads) outbids for http://: no effect on live channels.
-        // Kept for films, as before.
-        media.addOption(":http-reconnect")
-        // Live read mode of the new http access (`http-continuous`): OFF by default
-        // (TamixLiveRecovery.httpContinuous). Measured with libvlc 3.0.21 on real
-        // channels it stales VLC's time and picture counters for 1-4 s at a time.
-        if request.isLive && TamixLiveRecovery.httpContinuous {
-            media.addOption(":http-continuous")
-        }
-        // `clock-jitter` is left at VLC's 5000 (see TamixLiveRecovery.clockJitterMs).
-        if request.isLive, let jitter = TamixLiveRecovery.clockJitterMs {
-            media.addOption(":clock-jitter=\(jitter)")
+        if request.isLive {
+            // The cushion of a live channel: measured, in TamixLiveFormat.
+            options.forEach { media.addOption($0) }
+        } else {
+            media.addOption(":network-caching=1200")
+            // Of the two http modules in 3.0.x this belongs to the old one,
+            // which the new one outbids: kept for films, as it was.
+            media.addOption(":http-reconnect")
         }
         if atMs >= 1000 {
             media.addOption(":start-time=\(atMs / 1000)")
@@ -275,6 +267,7 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
             render: render, vlc: Int64(stats.displayedPictures), delivered: bridge?.framesDelivered ?? 0)
         return TamixVlcCounters(
             frames: frames ?? 0,
+            decoded: Int64(stats.decodedVideo),
             bytes: Int64(max(stats.readBytes, stats.demuxReadBytes)),
             lost: Int64(stats.lostPictures),
             corrupted: Int64(stats.demuxCorrupted),
@@ -296,6 +289,11 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
 
     var audioTracks: [TamixTrack] {
         TamixVlcEngine.tracks(player.audioTrackIndexes, player.audioTrackNames)
+    }
+
+    /// The stream announces a picture (a radio does not).
+    var hasVideo: Bool {
+        !TamixVlcEngine.tracks(player.videoTrackIndexes, player.videoTrackNames).isEmpty
     }
 
     var subtitleTracks: [TamixTrack] {
@@ -367,11 +365,9 @@ final class TamixVlcEngine: NSObject, VLCMediaPlayerDelegate {
         case .playing, .paused:
             reportVideoRatio()
             owner?.enginePlayingChanged()
-        case .buffering:
-            owner?.engineBuffering()
         case .ended, .stopped:
             // `stopped` unasked: VLC's input died without saying `ended`.
-            owner?.engineEnded()
+            owner?.engineEnded(httpStatus: log.httpStatus, connectionFailed: log.connectionFailed)
         case .error:
             owner?.engineFailed(httpStatus: log.httpStatus, connectionFailed: log.connectionFailed)
         default:

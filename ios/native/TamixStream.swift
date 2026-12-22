@@ -19,9 +19,10 @@ protocol TamixStreamHost: AnyObject {
 /// One stream in the engine: opens it, opens it again when it drops, remembers
 /// where a film was and closes the connection whenever nobody needs it.
 ///
-/// A live channel that stops is handled by the antifreeze (TamixLiveRecovery,
-/// whose numbers are all in one place): a nudge, then the same signal again,
-/// and only if that does not hold another signal or the slow retries.
+/// A live channel is looked at before VLC opens it (TamixSignalProbe: is it on
+/// the air?) and watched while it plays (TamixLiveRecovery, whose numbers are
+/// all in one place): the same signal again when the picture has stopped, and
+/// only if that does not hold another signal or the slow retries.
 final class TamixStream: TamixVlcEngineOwner {
     // A film playing this long starts its next cut from a full budget (a live
     // channel's budget has its own, TamixLiveRecovery.sustained).
@@ -41,10 +42,16 @@ final class TamixStream: TamixVlcEngineOwner {
     private var request: TamixPlayRequest?
     private var policy = TamixReconnectPolicy()
     /// The antifreeze of the live signal that is loaded.
-    private var recovery = TamixLiveRecovery(memory: TamixStream.bufferMemory)
-    /// The buffer level this device has needed, for every channel until the
-    /// app closes (main thread only; nothing is written to disk).
-    private static var bufferMemory = TamixLiveBufferMemory()
+    private var recovery = TamixLiveRecovery()
+    private let probe = TamixSignalProbe()
+    /// The live address is being looked at; VLC opens it afterwards.
+    private var probing = false
+    /// The address VLC was last given for this channel (a list's is the one
+    /// its redirect led to).
+    private var liveAddress: URL?
+    /// That address was opened again without looking: what it carries (a
+    /// session of the provider) may have expired meanwhile.
+    private var trusted = false
     private var retry: DispatchWorkItem?
     private var inFront = true
     /// Closed because nobody watches; opens again on the way back.
@@ -58,6 +65,8 @@ final class TamixStream: TamixVlcEngineOwner {
     private var failureReported = false
     /// Closed after the report: the account's connection is the web's to use.
     private var held = false
+    /// Why, when trying the same signal again would be a loop.
+    private var hopeless: (failure: TamixStreamFailure, httpStatus: Int)?
     private let network = NWPathMonitor()
     private var online = true
     private var showing = false
@@ -87,13 +96,13 @@ final class TamixStream: TamixVlcEngineOwner {
 
     var isLoaded: Bool { request != nil }
     /// False until open(): a channel skipped in a burst never connects.
-    var opened: Bool { suspended || engine.isOpen }
+    var opened: Bool { suspended || probing || engine.isOpen }
     /// Open, or about to open again by itself.
     var active: Bool { opened || retry != nil }
     var playedMs: Double { playedSeconds * 1000 }
     /// This stream showed a picture at some point (a later failure is a cut,
     /// not a signal that never worked).
-    var hasPlayed: Bool { everPlayed }
+    var hasPlayed: Bool { everPlayed && !recovery.pictureless }
     /// -1 while unknown, and always for live.
     var durationMs: Int64 { live || knownDurationMs <= 0 ? -1 : knownDurationMs }
 
@@ -103,7 +112,8 @@ final class TamixStream: TamixVlcEngineOwner {
         request = next
         engine.owner = self
         policy.reset()
-        recovery = TamixLiveRecovery(memory: TamixStream.bufferMemory)
+        recovery = TamixLiveRecovery(format: TamixLiveFormat.of(next.url))
+        liveAddress = nil
         inFront = front
         suspended = false
         paused = false
@@ -120,6 +130,11 @@ final class TamixStream: TamixVlcEngineOwner {
 
     /// Opens (or opens again) the stream: live at its edge, a film where it was.
     func open() {
+        open(atOnce: false)
+    }
+
+    /// `atOnce`: a live address that worked a moment ago is not looked at again.
+    private func open(atOnce: Bool) {
         cancelRetry()
         guard let request = request, engine.owner === self else { return }
         guard inFront else {
@@ -127,12 +142,46 @@ final class TamixStream: TamixVlcEngineOwner {
             return
         }
         resetProgress()
-        // First what this opening asks for, then the connection counts as open.
-        let caching = recovery.cachingMs
-        recovery.opened(uptime)
         paused = false
         host?.streamWaiting()
-        engine.open(request, atMs: request.isLive ? 0 : positionMs, cachingMs: caching, render: render)
+        guard request.isLive else {
+            engine.open(request, url: request.url, atMs: positionMs, render: render)
+            return
+        }
+        trusted = atOnce && liveAddress != nil
+        if trusted, let address = liveAddress {
+            openLive(request, address)
+            return
+        }
+        // One connection: VLC's goes before the look.
+        engine.close()
+        probing = true
+        probe.start(request.url, headers: request.vlcHeaders) { [weak self] result in
+            self?.probed(result)
+        }
+    }
+
+    private func probed(_ result: TamixProbeResult) {
+        probing = false
+        guard let request = request, live else { return }
+        switch result {
+        case .ready(let address, let format):
+            if format != recovery.format { recovery = TamixLiveRecovery(format: format) }
+            openLive(request, address)
+        case .offAir:
+            recover(.offAir, code: "LIVE_OFF_AIR", httpStatus: 0, end: .still)
+        case .refused(let status):
+            recover(.classify(httpStatus: status, connectionFailed: false), code: "HTTP_STATUS",
+                    httpStatus: status, end: .refused(status))
+        case .silent:
+            recover(.network, code: "HTTP_TIMEOUT", httpStatus: 0, end: .still)
+        }
+    }
+
+    private func openLive(_ request: TamixPlayRequest, _ address: URL) {
+        liveAddress = address
+        recovery.opened(uptime)
+        engine.open(request, url: address, atMs: 0, options: recovery.format.options, render: render)
     }
 
     /// Changes how the picture is shown: the stream in the engine opens again
@@ -143,13 +192,14 @@ final class TamixStream: TamixVlcEngineOwner {
         guard render != next else { return }
         render = next
         guard engine.owner === self, request != nil, engine.isOpen else { return }
-        self.open()
+        open(atOnce: true)
     }
 
     /// The viewer asked again: the whole budget of attempts is back.
     func retryNow() {
         policy.reset()
         recovery.refill()
+        TamixSignalProbe.memory.forget()
         self.open()
     }
 
@@ -169,11 +219,9 @@ final class TamixStream: TamixVlcEngineOwner {
     func release() {
         if request != nil, live {
             let stats = antifreezeSummary()
-            rememberBuffer()
             if stats.stalls > 0 || stats.reloads > 0 || stats.switches > 0 {
                 note("session stalls=\(stats.stalls) stalledMs=\(Int(stats.stalledMs)) "
-                    + "pushes=\(stats.pushes) reloads=\(stats.reloads) switches=\(stats.switches) "
-                    + "bufferLevel=\(stats.bufferLevel) lostPictures=\(stats.lostPictures) "
+                    + "reloads=\(stats.reloads) switches=\(stats.switches) lostPictures=\(stats.lostPictures) "
                     + "corruptedPackets=\(stats.corruptedPackets) discontinuities=\(stats.discontinuities)")
             }
         }
@@ -196,7 +244,7 @@ final class TamixStream: TamixVlcEngineOwner {
     /// Nobody watches: the account's only connection is free for another device.
     func toBack() {
         inFront = false
-        guard engine.owner === self, engine.isOpen || retry != nil else { return }
+        guard engine.owner === self, engine.isOpen || probing || retry != nil else { return }
         stop()
         suspended = true
     }
@@ -248,13 +296,16 @@ final class TamixStream: TamixVlcEngineOwner {
     // MARK: - Every second
 
     var isPlaying: Bool {
-        showing && !paused && engine.isPlaying && uptime - lastProgress < TamixStream.moving
+        guard showing, !paused, engine.isPlaying else { return false }
+        // A live picture may go on for seconds after VLC's last word of it.
+        return live ? recovery.isMoving(uptime) : uptime - lastProgress < TamixStream.moving
     }
 
     /// Counts what was really watched and notices a stuck connection.
     /// Returns whether it is playing.
     func tick() -> Bool {
         let now = uptime
+        let stopped = live && engine.owner === self && engine.isOpen && lookAtLive(now) == .dropped
         let playing = isPlaying
         if playing {
             playedSeconds += now - lastTick
@@ -270,11 +321,15 @@ final class TamixStream: TamixVlcEngineOwner {
         lastTick = now
         if engine.owner === self, engine.isOpen {
             if live {
-                watchLive(now, playing: playing)
+                if stopped {
+                    recover(.network, code: "STREAM_TIMEOUT", httpStatus: 0, end: .still)
+                } else if showing, !playing {
+                    host?.streamWaiting()
+                }
             } else {
                 knownDurationMs = max(knownDurationMs, engine.lengthMs)
                 if !paused, now - lastProgress > TamixStream.filmStall {
-                    recover(.network, code: "STREAM_TIMEOUT", httpStatus: 0)
+                    recover(.network, code: "STREAM_TIMEOUT", httpStatus: 0, end: .still)
                 } else if showing, !paused, !playing {
                     host?.streamWaiting()
                 }
@@ -283,30 +338,23 @@ final class TamixStream: TamixVlcEngineOwner {
         return playing
     }
 
-    /// The antifreeze's look at a live channel (levels 1 and 2 here; the
-    /// reload and what follows are in `recover`).
-    private func watchLive(_ now: TimeInterval, playing: Bool) {
+    /// The antifreeze's look at a live channel.
+    private func lookAtLive(_ now: TimeInterval) -> TamixLiveVerdict {
         let counters = engine.counters
         var sample = TamixLiveSample(
             now: now, positionMs: lastTime, frames: counters?.frames, bytes: counters?.bytes)
+        // Asked of VLC only until the first picture.
+        sample.decoded = counters?.decoded
+        sample.hasVideo = counters?.decoded == 0 && engine.hasVideo
         if TamixLiveRecovery.faultCounters {
             sample.lost = counters?.lost
             sample.corrupted = counters?.corrupted
             sample.discontinuities = counters?.discontinuities
         }
         let verdict = recovery.look(sample)
-        rememberBuffer()
         // Sustained playing gives the slow retries their budget back as well.
         if recovery.consumeRefill() { policy.reset() }
-        switch verdict {
-        case .wait:
-            if showing, !playing { host?.streamWaiting() }
-        case .push:
-            note("N2 push (play again)")
-            engine.play()
-        case .dropped:
-            recover(.network, code: "STREAM_TIMEOUT", httpStatus: 0)
-        }
+        return verdict
     }
 
     // MARK: - Engine
@@ -331,26 +379,31 @@ final class TamixStream: TamixVlcEngineOwner {
         if paused { host?.streamPaused() }
     }
 
-    func engineBuffering() {
-        guard live else { return }
-        recovery.buffering(uptime)
-        rememberBuffer()
-    }
-
-    func engineEnded() {
+    func engineEnded(httpStatus: Int, connectionFailed: Bool) {
         if live {
-            // A live channel never ends: the provider dropped the connection.
-            recover(.network, code: "LIVE_STREAM_ENDED", httpStatus: 0)
+            // VLC also "ends" a channel whose list was refused.
+            if httpStatus > 0 {
+                engineFailed(httpStatus: httpStatus, connectionFailed: connectionFailed)
+                return
+            }
+            // A live channel never ends: the provider closed the connection,
+            // or a piece of the list failed (VLC does not ask for it again).
+            recover(.network, code: "LIVE_STREAM_ENDED", httpStatus: 0, end: .closed)
         } else if everPlayed && (knownDurationMs <= 0 || positionMs >= knownDurationMs - TamixStream.endMarginMs) {
             engine.close()
             host?.streamEnded()
         } else {
             // Opened but with nothing to show, or cut halfway.
-            recover(everPlayed ? .network : .unknown, code: "STREAM_ENDED_EARLY", httpStatus: 0)
+            recover(everPlayed ? .network : .unknown, code: "STREAM_ENDED_EARLY", httpStatus: 0, end: .closed)
         }
     }
 
     func engineFailed(httpStatus: Int, connectionFailed: Bool) {
+        if live, trusted, httpStatus > 0 {
+            // The old address was refused, not the channel: asked anew.
+            self.open()
+            return
+        }
         var failure = TamixStreamFailure.classify(httpStatus: httpStatus, connectionFailed: connectionFailed)
         // It was playing: whatever VLC tripped over, the stream broke. A live
         // signal the web can replace that fails before its first picture is
@@ -360,84 +413,99 @@ final class TamixStream: TamixVlcEngineOwner {
         let askable = live && request?.failover == true && !failureReported
         if failure == .unknown && (everPlayed || askable) { failure = .network }
         let code = httpStatus > 0 ? "VLC_HTTP_STATUS" : (connectionFailed ? "VLC_CONNECTION" : "VLC_ERROR")
-        // The provider said no (404, 5xx): the same address will say it again.
-        let refused = httpStatus > 0 && (failure == .channel || failure == .server)
-        recover(failure, code: code, httpStatus: httpStatus, refused: refused)
+        recover(failure, code: code, httpStatus: httpStatus, end: httpStatus > 0 ? .refused(httpStatus) : .closed)
     }
 
     /// Waits and tries again, or tells the host there is no point.
     ///
-    /// A live channel that stopped (still, closed by the server or failed)
-    /// first gets the same signal again, its connection closed beforehand
-    /// (level 3). Only when that does not hold (level 4) is the signal given
-    /// up: to the web if it has another one, else the slow retries.
+    /// A live channel that stopped (still, closed by the provider or failed)
+    /// first gets the same signal again, its connection closed beforehand.
+    /// Only when that does not hold is the signal given up: to the web if it
+    /// has another one, else the slow retries. A channel that is not
+    /// broadcasting goes straight there, and is never retried.
     private func recover(
-        _ failure: TamixStreamFailure, code: String, httpStatus: Int, refused: Bool = false
+        _ reason: TamixStreamFailure, code: String, httpStatus: Int, end: TamixLiveEnd
     ) {
         stop()
+        var failure = reason
         if live && !online {
             // Without a connection nothing is the signal's fault, and no attempt is spent.
             host?.streamWaiting()
             schedule(after: TamixStream.offlineRetry)
             return
         }
-        if live, failure.signalMayBeDown {
-            let step = refused ? recovery.refused(uptime) : recovery.dropped(uptime)
-            rememberBuffer()
-            switch step {
+        if live, failure.signalMayBeDown, failure != .offAir {
+            switch recovery.dropped(uptime, end) {
             case .reload(let wait):
-                note("N3 reload \(recovery.reloads)/\(TamixLiveRecovery.maxReloads) in \(wait)s "
-                    + "(\(code), buffer level \(recovery.bufferLevel))")
+                note("same signal again \(recovery.reloads)/\(TamixLiveRecovery.reloadWaits.count) in \(wait)s (\(code))")
                 host?.streamWaiting()
-                schedule(after: wait)
+                schedule(after: wait, atOnce: recovery.reopensAtOnce)
                 return
-            case .switchSignal:
-                note("N4 signal given up (\(code))")
+            case .giveUp:
+                note("signal given up (\(code))")
+            case .offAir:
+                note("not broadcasting (\(code))")
+                failure = .offAir
+                if let url = request?.url { TamixSignalProbe.memory.channelIsOffAir(url, uptime) }
             }
         }
-        let level4 = TamixLiveRecovery.escalation(
+        let next = TamixLiveRecovery.escalation(
             failover: request?.failover ?? false, alreadyAsked: failureReported)
-        if live, level4 == .askWeb, failure.signalMayBeDown {
+        // A refused account may be the previous connection still counted: asked
+        // again once, and if it is refused again it is this copy.
+        let refusedTwice = failure == .account && !hasPlayed && policy.attempts > 0
+        if live, next == .askWeb, failure.signalMayBeDown || refusedTwice {
             failureReported = true
             // Nothing reconnects here until the web takes over, says it has no
             // other signal (carryOn) or never answers.
             held = true
+            if failure == .offAir || failure == .channel { hopeless = (failure, httpStatus) }
             host?.streamWaiting()
             schedule(after: TamixStream.signalHold)
             host?.streamSignalFailed(failure, httpStatus: httpStatus)
             return
         }
-        guard let delay = policy.nextDelay(failure, live: live) else {
-            host?.streamGaveUp(failure, code: code, httpStatus: httpStatus)
+        guard let delay = policy.nextDelay(failure, live: live, played: hasPlayed) else {
+            // It is there and shows nothing: not a network failure to the viewer.
+            let mute = failure == .network && live && !hasPlayed && liveAddress != nil
+            host?.streamGaveUp(mute ? .offAir : failure, code: code, httpStatus: httpStatus)
             return
         }
         host?.streamWaiting()
         if policy.attempts > 1 {
-            host?.streamReconnecting(policy.attempts, of: policy.maxAttempts(failure, live: live))
+            host?.streamReconnecting(
+                policy.attempts, of: policy.maxAttempts(failure, live: live, played: hasPlayed))
         }
         schedule(after: delay)
     }
 
     /// One line of the antifreeze's log. Never the address of the stream.
-    private func rememberBuffer() {
-        TamixStream.bufferMemory = recovery.memory
-    }
-
     private func note(_ text: String) {
         NSLog("%@", "[antifreeze] " + text)
     }
 
-    private func schedule(after delay: TimeInterval) {
-        let work = DispatchWorkItem { [weak self] in self?.open() }
+    private func schedule(after delay: TimeInterval, atOnce: Bool = false) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            if !self.sayHopeless() { self.open(atOnce: atOnce) }
+        }
         retry = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// The web has no other signal for the one reported: back to reconnecting
-    /// it. False when it was not being held.
+    /// it, or the reason on screen if that would be a loop. False when it was
+    /// not being held.
     func carryOn() -> Bool {
         guard held else { return false }
-        self.open()
+        if !sayHopeless() { self.open() }
+        return true
+    }
+
+    private func sayHopeless() -> Bool {
+        guard let why = hopeless else { return false }
+        cancelRetry()
+        host?.streamGaveUp(why.failure, code: "LIVE_OFF_AIR", httpStatus: why.httpStatus)
         return true
     }
 
@@ -445,6 +513,9 @@ final class TamixStream: TamixVlcEngineOwner {
         retry?.cancel()
         retry = nil
         held = false
+        hopeless = nil
+        probe.cancel()
+        probing = false
     }
 
     private func resetProgress() {
